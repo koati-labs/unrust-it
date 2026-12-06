@@ -3,7 +3,7 @@
 
 use crate::render::{
     extract_render_scene_with_highlights, pick_entity_along_ray, ImportedFrameMarker, OrbitCamera,
-    OverlayFlags, PickedEntity, RenderSceneData, SceneHighlights,
+    OverlayFlags, PerceptionOverlayData, PickedEntity, RenderSceneData, SceneHighlights,
 };
 use crate::scene::{
     arm_palette_color, build_imported_frame_markers, evaluate_frame_snapshot,
@@ -179,6 +179,7 @@ pub struct StudioState {
     // Viewport & Camera State
     pub camera: OrbitCamera,
     pub overlays: OverlayFlags,
+    pub perception_overlay: PerceptionOverlayData,
     pub render_scene: RenderSceneData,
     pub viewport_dirty: bool,
     pub viewport_logical_size: (u32, u32),
@@ -260,6 +261,7 @@ impl StudioState {
             live_jog_mode: false,
             camera: OrbitCamera::default(),
             overlays: OverlayFlags::default(),
+            perception_overlay: PerceptionOverlayData::default(),
             render_scene: RenderSceneData::default(),
             viewport_dirty: true,
             viewport_logical_size: (900, 620),
@@ -514,6 +516,7 @@ impl StudioState {
             self.acm_selected_pair.as_ref(),
         );
         highlights.imported_frames = self.imported_frame_markers.clone();
+        highlights.perception = self.perception_overlay.clone();
         self.render_scene = extract_render_scene_with_highlights(
             &self.workcell,
             &self.spec,

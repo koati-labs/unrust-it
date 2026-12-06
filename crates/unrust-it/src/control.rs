@@ -356,7 +356,8 @@ impl ReactiveServoController {
         }
 
         // 1. Evaluate FK and query all signed distance witnesses within max configured activation distance
-        let max_act = env.max_activation_distance(self.config.cbf_activation_distance);
+        let vel_lookahead = (env.max_obstacle_speed() / self.config.cbf_gamma.max(1e-3)).min(0.5);
+        let max_act = env.max_activation_distance(self.config.cbf_activation_distance) + vel_lookahead;
         env.query_signed_distances(
             model,
             q_current,
@@ -638,9 +639,18 @@ impl ReactiveServoController {
         for w in &self.witnesses {
             let d_min = env.effective_pair_margin(&w.pair, self.config.safety_margin)
                 + self.config.cbf_margin_padding.max(0.0);
+            let v_approach = match w.pair {
+                CollidingPair::LinkToObstacle { obstacle, .. }
+                | CollidingPair::PayloadToObstacle { obstacle, .. } => {
+                    let v_obs = env.obstacle_velocity(obstacle);
+                    w.normal_world.dot(&v_obs).max(0.0)
+                }
+                _ => 0.0,
+            };
             let d_act = env
                 .effective_pair_activation(&w.pair, self.config.cbf_activation_distance)
-                .max(d_min + 1e-3);
+                .max(d_min + 1e-3)
+                + (v_approach / self.config.cbf_gamma.max(1e-3)).min(0.5);
             if w.signed_distance > d_act {
                 continue;
             }
@@ -660,7 +670,7 @@ impl ReactiveServoController {
                 continue;
             }
 
-            let b_i = -self.config.cbf_gamma * (w.signed_distance - d_min);
+            let b_i = -self.config.cbf_gamma * (w.signed_distance - d_min) + v_approach;
             self.cbf_a_rows.extend_from_slice(&self.j_dist_row);
             self.cbf_b_rhs.push(b_i);
             self.cbf_a_winv_a.push(a_winv_a);

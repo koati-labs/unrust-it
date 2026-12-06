@@ -1108,13 +1108,15 @@ impl CollisionWorkspace {
     }
 }
 
-/// A static obstacle in the robot's world frame.
+/// A static or dynamic obstacle in the robot's world frame.
 #[derive(Debug, Clone)]
 pub struct Obstacle {
     /// Shape supplied by `parry3d` (`parry3d-f64`).
     pub shape: SharedShape,
     /// Pose of the shape in world coordinates.
     pub pose: Isometry3<f64>,
+    /// Linear velocity in world coordinates (m/s), used for velocity-compensated CBF avoidance.
+    pub linear_velocity: Vector3<f64>,
 }
 
 impl Obstacle {
@@ -1269,7 +1271,11 @@ impl CollisionEnvironment {
             self.obstacle_active.resize(self.obstacles.len(), true);
         }
         let id = ObstacleId(self.obstacles.len() as u32);
-        self.obstacles.push(Obstacle { shape, pose });
+        self.obstacles.push(Obstacle {
+            shape,
+            pose,
+            linear_velocity: Vector3::zeros(),
+        });
         self.obstacle_active.push(true);
         self.obstacle_margins.push(None);
         self.obstacle_activations.push(None);
@@ -1299,6 +1305,43 @@ impl CollisionEnvironment {
         }
         self.obstacles[id.0 as usize].pose = pose;
         true
+    }
+
+    /// Sets the world-frame linear velocity (m/s) of an active obstacle for velocity-compensated
+    /// CBF safety filtering without requiring a BVH rebuild.
+    pub fn set_obstacle_velocity(
+        &mut self,
+        id: ObstacleId,
+        linear_velocity: Vector3<f64>,
+    ) -> bool {
+        if !self.is_obstacle_active(id) {
+            return false;
+        }
+        self.obstacles[id.0 as usize].linear_velocity = linear_velocity;
+        true
+    }
+
+    /// Returns the world-frame linear velocity (m/s) of an active obstacle (zero if inactive).
+    #[inline]
+    pub fn obstacle_velocity(&self, id: ObstacleId) -> Vector3<f64> {
+        if self.is_obstacle_active(id) {
+            self.obstacles[id.0 as usize].linear_velocity
+        } else {
+            Vector3::zeros()
+        }
+    }
+
+    /// Returns the maximum linear speed (m/s) across all active obstacles (`0.0` when all static).
+    #[inline]
+    pub fn max_obstacle_speed(&self) -> f64 {
+        let mut max_sq = 0.0_f64;
+        for (_, obs) in self.active_obstacles() {
+            let s2 = obs.linear_velocity.norm_squared();
+            if s2 > max_sq {
+                max_sq = s2;
+            }
+        }
+        max_sq.sqrt()
     }
 
     /// Replaces the geometry shape of an existing active obstacle and rebuilds the obstacle BVH.

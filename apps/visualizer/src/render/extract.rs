@@ -44,6 +44,9 @@ pub struct OverlayFlags {
     pub show_tf_frames: bool,
     pub show_target_ghosts: bool,
     pub show_floor_grid: bool,
+    pub show_sensor_cloud: bool,
+    pub show_dynamic_voxels: bool,
+    pub show_ekf_velocities: bool,
 }
 
 impl Default for OverlayFlags {
@@ -64,6 +67,9 @@ impl Default for OverlayFlags {
             show_tf_frames: true,
             show_target_ghosts: true,
             show_floor_grid: true,
+            show_sensor_cloud: true,
+            show_dynamic_voxels: true,
+            show_ekf_velocities: true,
         }
     }
 }
@@ -107,6 +113,47 @@ pub struct ImportedFrameMarker {
     pub color_rgba: [f32; 4],
 }
 
+/// Live perception overlay data for Studio 3D viewport rendering (Milestone 4C).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PerceptionOverlayData {
+    /// World-space sensor points paired with their self-filter tag (`ObstacleHit` vs `FreeOnlyHitRobot`).
+    pub sensor_points: Vec<([f32; 3], unrust_it_perception::PointTag)>,
+    /// World-space occupied dynamic voxel centers (meters).
+    pub dynamic_voxels: Vec<[f32; 3]>,
+    /// Isotropic dynamic voxel edge length (meters).
+    pub dynamic_voxel_size: f32,
+    /// Tracked near-field dynamic obstacles (position, velocity, radius) from CV-EKF.
+    pub ekf_tracks: Vec<unrust_it_perception::TrackedObstacle>,
+}
+
+impl PerceptionOverlayData {
+    /// Builds a [`PerceptionOverlayData`] snapshot directly from live `unrust-it-perception` types.
+    pub fn from_fusion_state(
+        cloud: Option<&unrust_it_perception::FilteredCloudSoA>,
+        voxel_grid: Option<&unrust_it_perception::DynamicVoxelGrid>,
+        snapshot: Option<&unrust_it_perception::TrackedObstacleSnapshot>,
+    ) -> Self {
+        let mut out = Self::default();
+        if let Some(c) = cloud {
+            out.sensor_points.reserve(c.len);
+            for i in 0..c.len {
+                let tag = c.tags[i];
+                if tag != unrust_it_perception::PointTag::Invalid {
+                    out.sensor_points.push(([c.x[i], c.y[i], c.z[i]], tag));
+                }
+            }
+        }
+        if let Some(vg) = voxel_grid {
+            out.dynamic_voxel_size = vg.config().voxel_size;
+            vg.occupied_voxel_centers_into(&mut out.dynamic_voxels);
+        }
+        if let Some(snap) = snapshot {
+            out.ekf_tracks.extend_from_slice(snap.as_slice());
+        }
+        out
+    }
+}
+
 /// Interactive 3D selection & ACM-pair highlight specification.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SceneHighlights {
@@ -115,6 +162,7 @@ pub struct SceneHighlights {
     pub highlighted_obstacles: Vec<ObstacleId>,
     pub highlighted_pair_segment: Option<([f64; 3], [f64; 3])>,
     pub imported_frames: Vec<ImportedFrameMarker>,
+    pub perception: PerceptionOverlayData,
 }
 
 /// Entity intersected by a 3D viewport picking ray.
@@ -593,6 +641,68 @@ pub fn extract_render_scene_with_highlights(
         }
     }
 
+    // 7d. Live Perception Overlays: Sensor Clouds, Dynamic Voxels, and EKF Velocity Vectors
+    if overlays.show_sensor_cloud {
+        for &(pt, tag) in &highlights.perception.sensor_points {
+            let pos = Vector3::new(pt[0] as f64, pt[1] as f64, pt[2] as f64);
+            let (size, color) = match tag {
+                unrust_it_perception::PointTag::ObstacleHit => (0.012, [0.18, 0.88, 0.96, 0.92]),
+                unrust_it_perception::PointTag::FreeOnlyHitRobot => {
+                    (0.008, [0.68, 0.42, 0.95, 0.55])
+                }
+                unrust_it_perception::PointTag::Invalid => continue,
+            };
+            out.cubes.push(SolidInstance {
+                model_mat: translation_scale_mat4(pos, [size, size, size]),
+                color,
+            });
+        }
+    }
+
+    if overlays.show_dynamic_voxels && !highlights.perception.dynamic_voxels.is_empty() {
+        let vs = highlights.perception.dynamic_voxel_size.max(0.01) * 0.88;
+        let vox_color = [0.98, 0.52, 0.14, 0.82];
+        for &c in &highlights.perception.dynamic_voxels {
+            let pos = Vector3::new(c[0] as f64, c[1] as f64, c[2] as f64);
+            out.cubes.push(SolidInstance {
+                model_mat: translation_scale_mat4(pos, [vs, vs, vs]),
+                color: vox_color,
+            });
+        }
+    }
+
+    if overlays.show_ekf_velocities {
+        let vel_color = [1.0, 0.24, 0.34, 0.96];
+        let sph_color = [0.96, 0.28, 0.36, 0.34];
+        for track in &highlights.perception.ekf_tracks {
+            let pos = Vector3::new(track.position[0], track.position[1], track.position[2]);
+            let r = track.radius.max(0.015) as f32;
+            push_translucent_sphere(&mut translucent_with_dist, camera_eye, pos, r, sph_color);
+
+            let vel = Vector3::new(track.velocity[0], track.velocity[1], track.velocity[2]);
+            let speed = vel.norm();
+            if speed > 0.01 {
+                let tip = pos + vel * 0.5;
+                let dir = vel / speed;
+                let ref_up = if dir.z.abs() < 0.9 {
+                    Vector3::z()
+                } else {
+                    Vector3::x()
+                };
+                let side = dir.cross(&ref_up).normalize();
+                let barb_len = (speed * 0.12).clamp(0.02, 0.08);
+                let barb_a = tip - dir * barb_len + side * (barb_len * 0.45);
+                let barb_b = tip - dir * barb_len - side * (barb_len * 0.45);
+
+                for lines in [&mut out.overlay_lines, &mut out.xray_lines] {
+                    push_line(lines, pos, tip, vel_color);
+                    push_line(lines, tip, barb_a, vel_color);
+                    push_line(lines, tip, barb_b, vel_color);
+                }
+            }
+        }
+    }
+
     // 8. 3D ESDF 2D Slice
     if overlays.show_esdf_slice {
         out.esdf_slice = extract_esdf_slice(
@@ -961,5 +1071,53 @@ mod tests {
         assert_eq!(with_hl.spheres.len(), base.spheres.len() + 2);
         assert_eq!(with_hl.cylinders.len(), base.cylinders.len() + 1);
         assert_eq!(with_hl.xray_lines.len(), base.xray_lines.len() + 2);
+    }
+
+    #[test]
+    fn extract_render_scene_emits_perception_overlays() {
+        let spec = preset_workcell(PresetId::ThreeArmCloseProximity);
+        let wc = spec.compile(1).unwrap();
+        let mut ws = wc.env.create_workspace(&wc.model);
+        let snap = evaluate_frame_snapshot(&wc, wc.q_start.as_slice(), &[], 5, None, &mut ws);
+        let cam = OrbitCamera::default();
+        let overlays = OverlayFlags::default();
+
+        let base = extract_render_scene(&wc, &spec, &snap, None, cam.eye_position(), &overlays);
+        let hl = SceneHighlights {
+            perception: PerceptionOverlayData {
+                sensor_points: vec![
+                    ([0.2, 0.1, 0.5], unrust_it_perception::PointTag::ObstacleHit),
+                    ([0.1, 0.0, 0.4], unrust_it_perception::PointTag::FreeOnlyHitRobot),
+                ],
+                dynamic_voxels: vec![[0.2, 0.1, 0.5]],
+                dynamic_voxel_size: 0.05,
+                ekf_tracks: vec![unrust_it_perception::TrackedObstacle {
+                    track_id: 1,
+                    position: [0.2, 0.1, 0.5],
+                    velocity: [-0.4, 0.1, 0.0],
+                    radius: 0.08,
+                    confidence: 0.9,
+                }],
+            },
+            ..Default::default()
+        };
+        let with_perc = extract_render_scene_with_highlights(
+            &wc,
+            &spec,
+            &snap,
+            None,
+            cam.eye_position(),
+            &overlays,
+            &hl,
+        );
+        // 2 sensor points + 1 dynamic voxel = 3 cubes
+        assert_eq!(with_perc.cubes.len(), base.cubes.len() + 3);
+        // 1 EKF bounding sphere
+        assert_eq!(
+            with_perc.translucent_spheres.len(),
+            base.translucent_spheres.len() + 1
+        );
+        // 3 line segments (6 vertices) for velocity arrow + 2 barbs
+        assert_eq!(with_perc.xray_lines.len(), base.xray_lines.len() + 6);
     }
 }

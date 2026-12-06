@@ -14,7 +14,7 @@ This document tracks all completed engineering phases and commits on `main`, alo
 | **2C** | Compound tool payloads, per-pair safety margins, priority QP-CBF + curl, Two-Stage planner | **Complete** | `3f475f6` |
 | **2D** | Declarative scene engine, pure-`wgpu 30` 3D renderer, `egui 0.37` Studio UI, interactive inspectors | **Complete** | `556a732`, `9f8067a`, `1eff888`, `dbcf530` |
 | **3** | Core 1 kHz zero-alloc polish, `WorldScene`, `unrust-it-io` (TOML/JSON), Dual-Rate Pipeline | **Complete** | `5566be0`, `502e854`, `4bba845`, `c61a1cb` |
-| **4** | `unrust-it-perception`: Calibration ingestion, RGB-D/LiDAR/Radar self-filtering, dynamic ESDF + CV-EKF | **In Progress (4A & 4B Complete)** | `a80f551`, `89e3712` |
+| **4** | `unrust-it-perception`: Calibration ingestion, RGB-D/LiDAR/Radar self-filtering, dynamic ESDF + CV-EKF | **Complete** | `a80f551`, `89e3712` |
 | **5** | Mobile manipulators (`nq`/`nv`), CAD mesh ingestion (VHACD), ROS 2 / Zenoh / Python / C ABI | **Planned** | — |
 
 ---
@@ -101,7 +101,7 @@ This document tracks all completed engineering phases and commits on `main`, alo
   - 3-stage branchless `wide::f32x8` SIMD [`RobotSelfFilter`](../crates/unrust-it-perception/src/self_filter.rs) (Super-AABB → inflated link capsules → inflated payload/link spheres) tagging robot hits as `PointTag::FreeOnlyHitRobot` while preserving nearby obstacles as `PointTag::ObstacleHit`.
 - **Exit Criteria**: Verified 0 heap allocations under `CountingAlloc` for 160×120 decimated VGA depth filtering, LiDAR deskewing, Radar Doppler compensation, and `JointStateHistory::push`, plus synthetic self-occlusion, `< 1 mm` deskewing, and exact Doppler tests.
 
-#### Milestone 4C — Dual-Layer Real-Time World Fusion & Studio Overlay
+#### Milestone 4C — Dual-Layer Real-Time World Fusion & Studio Overlay ✅ Complete
 - **Deliverables**:
   - 30 Hz `f32` layer: `i8` log-odds `DynamicVoxelGrid` with deduplicated 3D DDA clearing, TTL decay, Radar velocity-swept predictive capsules, parallel 3D EDT / WGSL JFA -> `min(static_esdf, dyn_esdf)` uploaded to `GpuRobotContext`.
   - 1 kHz `f64` layer: near-field ROI clustering ($\le 48$ convex primitives) + 6-state CV-EKF multi-target tracker via lock-free triple buffer -> velocity-compensated CBF inequality.

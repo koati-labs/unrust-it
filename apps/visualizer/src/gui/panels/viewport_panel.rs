@@ -281,6 +281,24 @@ pub fn show(
                             )
                             .changed();
                         changed |= ui
+                            .checkbox(
+                                &mut state.overlays.show_sensor_cloud,
+                                "Live Sensor Cloud",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut state.overlays.show_dynamic_voxels,
+                                "Dynamic Voxels (30 Hz)",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut state.overlays.show_ekf_velocities,
+                                "EKF Velocity Vectors",
+                            )
+                            .changed();
+                        changed |= ui
                             .checkbox(&mut state.overlays.show_floor_grid, "Floor Grid")
                             .changed();
 

@@ -3865,6 +3865,7 @@ dependencies = [
  "approx",
  "nalgebra",
  "parry3d-f64",
+ "rayon",
  "roxmltree",
  "serde",
  "serde_json",
@@ -3907,6 +3908,7 @@ dependencies = [
  "thiserror 2.0.21",
  "unrust-it",
  "unrust-it-io",
+ "unrust-it-perception",
  "unrust-it-urdf",
  "wgpu",
 ]

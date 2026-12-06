@@ -511,6 +511,33 @@ impl WorldScene {
         self.update_obstacle_pose(handle, pose)
     }
 
+    /// Sets the world-frame linear velocity (m/s) of an active obstacle by handle for
+    /// velocity-compensated CBF avoidance.
+    pub fn set_obstacle_velocity(
+        &mut self,
+        handle: ObstacleHandle,
+        linear_velocity: nalgebra::Vector3<f64>,
+    ) -> Result<(), SceneError> {
+        let id = self.validate_handle(handle)?.handle.id;
+        self.env.set_obstacle_velocity(id, linear_velocity);
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Sets the world-frame linear velocity (m/s) of an active obstacle by name.
+    pub fn set_obstacle_velocity_by_name(
+        &mut self,
+        name: &str,
+        linear_velocity: nalgebra::Vector3<f64>,
+    ) -> Result<(), SceneError> {
+        let handle = self
+            .by_name
+            .get(name)
+            .copied()
+            .ok_or_else(|| SceneError::UnknownObstacleName(name.to_string()))?;
+        self.set_obstacle_velocity(handle, linear_velocity)
+    }
+
     /// Replaces the geometry shape of an active obstacle by handle, syncing BVH and dirty ESDF regions.
     pub fn update_obstacle_shape(
         &mut self,

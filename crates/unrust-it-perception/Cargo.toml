@@ -8,6 +8,8 @@ repository.workspace = true
 
 [dependencies]
 nalgebra.workspace = true
+parry3d.workspace = true
+rayon.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -18,5 +20,4 @@ wide.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
-parry3d.workspace = true
 unrust-it-urdf.workspace = true

@@ -70,6 +70,9 @@ pub enum PerceptionError {
     /// Malformed or incomplete OpenCV `FileStorage` XML document.
     #[error("OpenCV XML calibration error: {0}")]
     OpenCvXml(String),
+    /// Invalid runtime parameter (e.g. non-positive voxel size or mismatched grid dimensions).
+    #[error("invalid perception parameter: {0}")]
+    InvalidParameter(&'static str),
 }
 
 impl PerceptionError {
