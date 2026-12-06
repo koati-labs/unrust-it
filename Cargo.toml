@@ -12,7 +12,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/imesper/unrust-it"
+repository = "https://github.com/koati-labs/unrust-it"
 
 [workspace.dependencies]
 approx = "0.5"
@@ -31,6 +31,7 @@ thiserror = "2"
 toml = "1.2"
 unrust-it = { path = "crates/unrust-it" }
 unrust-it-io = { path = "crates/unrust-it-io" }
+unrust-it-perception = { path = "crates/unrust-it-perception" }
 unrust-it-urdf = { path = "crates/unrust-it-urdf" }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12", "gles", "noop"] }
 wide = "0.7"
