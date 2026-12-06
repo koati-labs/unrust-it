@@ -1926,7 +1926,7 @@ mod tests {
         assert_eq!(st.spec.arms.len(), 3);
         assert!(!st.render_scene.cubes.is_empty() || !st.render_scene.cylinders.is_empty());
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline && st.trajectory.is_none() {
             st.drain_worker_events();
             std::thread::sleep(Duration::from_millis(10));

@@ -391,10 +391,11 @@ fn execute_with_backend<B: BatchRolloutBackend>(
                 .map(|tp| ServoTarget::pose(tp.frame, tp.pose, 4.0))
                 .collect();
 
-            let dof = workcell.model.dof();
+            let nv = workcell.model.nv();
             let mut q_curr = q_init.0;
-            let mut qd_curr = vec![0.0; dof];
-            let mut dq_cmd = vec![0.0; dof];
+            let mut q_prev = q_curr.clone();
+            let mut qd_curr = vec![0.0; nv];
+            let mut dq_cmd = vec![0.0; nv];
             let mut ws = workcell.env.create_workspace(&workcell.model);
             let mut frames = Vec::new();
             let stride = (*record_stride).max(1);
@@ -411,12 +412,11 @@ fn execute_with_backend<B: BatchRolloutBackend>(
                         &mut dq_cmd,
                     )
                     .map_err(|e| e.to_string())?;
-                for k in 0..dof {
-                    q_curr[k] = workcell.model.dof_limits()[k]
-                        .position
-                        .clamp(q_curr[k] + dq_cmd[k] * servo_cfg.dt);
-                    qd_curr[k] = dq_cmd[k];
-                }
+                q_prev.copy_from_slice(&q_curr);
+                workcell
+                    .model
+                    .integrate_velocity(&q_prev, &dq_cmd, servo_cfg.dt, &mut q_curr);
+                qd_curr.copy_from_slice(&dq_cmd);
                 if step % stride == 0 || step + 1 == *num_steps {
                     let pose_err_mm = compute_task_pos_err_mm(
                         workcell,
@@ -484,23 +484,21 @@ fn execute_with_backend<B: BatchRolloutBackend>(
                 .map_err(|e| e.to_string())?;
 
             let mut dense = Vec::new();
+            let mut q_interp = vec![0.0; workcell.model.nq()];
             for seg in raw_wps.windows(2) {
                 for s in 0..4 {
                     let a = (s as f64) / 4.0;
-                    let q_interp: Vec<f64> = seg[0]
-                        .as_slice()
-                        .iter()
-                        .zip(seg[1].as_slice().iter())
-                        .map(|(x, y)| (1.0 - a) * x + a * y)
-                        .collect();
-                    dense.push(Configuration::new(q_interp));
+                    workcell
+                        .model
+                        .interpolate(seg[0].as_slice(), seg[1].as_slice(), a, &mut q_interp);
+                    dense.push(Configuration::new(q_interp.clone()));
                 }
             }
             if let Some(last) = raw_wps.last() {
                 dense.push(last.clone());
             }
 
-            let spline = CubicSplinePath::from_waypoints(&dense)
+            let spline = CubicSplinePath::from_waypoints_on_model(&workcell.model, &dense)
                 .ok_or_else(|| "insufficient waypoints for RRT cubic spline".to_string())?;
             let toppra = ToppraTrajectory::parameterize(
                 spline,
@@ -636,10 +634,11 @@ fn execute_with_backend<B: BatchRolloutBackend>(
                 .find(|a| a.uid == *arm_b_uid)
                 .ok_or_else(|| format!("unknown closed-chain arm `{arm_b_uid}`"))?;
 
-            let dof = workcell.model.dof();
+            let nv = workcell.model.nv();
             let mut q_curr = workcell.q_start.0.clone();
-            let mut qd_curr = vec![0.0; dof];
-            let mut dq_cmd = vec![0.0; dof];
+            let mut q_prev = q_curr.clone();
+            let mut qd_curr = vec![0.0; nv];
+            let mut dq_cmd = vec![0.0; nv];
             let mut env = workcell.env.clone();
             let mut ws = env.create_workspace(&workcell.model);
 
@@ -719,12 +718,11 @@ fn execute_with_backend<B: BatchRolloutBackend>(
                     &mut ws,
                 ));
 
-                for d in 0..dof {
-                    q_curr[d] = workcell.model.dof_limits()[d]
-                        .position
-                        .clamp(q_curr[d] + dq_cmd[d] * servo.dt);
-                    qd_curr[d] = dq_cmd[d];
-                }
+                q_prev.copy_from_slice(&q_curr);
+                workcell
+                    .model
+                    .integrate_velocity(&q_prev, &dq_cmd, servo.dt, &mut q_curr);
+                qd_curr.copy_from_slice(&dq_cmd);
                 let _ = closure.project(&workcell.model, &mut q_curr, &mut ws.transforms, 1e-6, 15);
             }
 
@@ -748,13 +746,13 @@ fn execute_with_backend<B: BatchRolloutBackend>(
 
         PlannerSpec::InteractiveSandbox => {
             let mut ws = workcell.env.create_workspace(&workcell.model);
-            let dof = workcell.model.dof();
+            let nv = workcell.model.nv();
             let frame = build_trajectory_frame(
                 workcell,
                 &workcell.env,
                 0.0,
                 workcell.q_start.as_slice(),
-                &vec![0.0; dof],
+                &vec![0.0; nv],
                 Vec::new(),
                 0.0,
                 0.0,

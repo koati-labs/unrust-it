@@ -58,12 +58,19 @@ pub struct RoiCluster {
 }
 
 /// Pre-allocated scratch buffers for zero-allocation near-field ROI clustering.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RoiClusterScratch {
+    max_roi_points: usize,
     roi_points: Vec<[f64; 3]>,
     visited: Vec<u8>,
     queue: Vec<usize>,
     members: Vec<usize>,
+}
+
+impl Clone for RoiClusterScratch {
+    fn clone(&self) -> Self {
+        Self::with_capacity(self.max_roi_points)
+    }
 }
 
 impl RoiClusterScratch {
@@ -71,6 +78,7 @@ impl RoiClusterScratch {
     pub fn with_capacity(max_roi_points: usize) -> Self {
         let cap = max_roi_points.max(64);
         Self {
+            max_roi_points: cap,
             roi_points: Vec::with_capacity(cap),
             visited: Vec::with_capacity(cap),
             queue: Vec::with_capacity(cap),
@@ -91,7 +99,7 @@ impl RoiClusterScratch {
         let cx = config.roi_center[0];
         let cy = config.roi_center[1];
         let cz = config.roi_center[2];
-        let cap = self.roi_points.capacity();
+        let cap = self.max_roi_points;
 
         for i in 0..cloud.len {
             if cloud.tags[i] != PointTag::ObstacleHit {
@@ -127,7 +135,7 @@ impl RoiClusterScratch {
         let cx = config.roi_center[0];
         let cy = config.roi_center[1];
         let cz = config.roi_center[2];
-        let cap = self.roi_points.capacity();
+        let cap = self.max_roi_points;
 
         for p in points {
             let px = p[0] as f64;
@@ -410,10 +418,28 @@ impl CvEkfTrack {
         radial_velocity_world_mps: f64,
         meas_doppler_std: f64,
     ) {
+        if !radial_velocity_world_mps.is_finite()
+            || !unit_ray_world.iter().all(|v| v.is_finite())
+        {
+            return;
+        }
+        let norm_sq = unit_ray_world[0] * unit_ray_world[0]
+            + unit_ray_world[1] * unit_ray_world[1]
+            + unit_ray_world[2] * unit_ray_world[2];
+        if norm_sq < 1e-12 {
+            return;
+        }
+        let inv_n = 1.0 / norm_sq.sqrt();
+        let ray = [
+            unit_ray_world[0] * inv_n,
+            unit_ray_world[1] * inv_n,
+            unit_ray_world[2] * inv_n,
+        ];
+
         let mut h = SMatrix::<f64, 1, 6>::zeros();
-        h[(0, 3)] = unit_ray_world[0];
-        h[(0, 4)] = unit_ray_world[1];
-        h[(0, 5)] = unit_ray_world[2];
+        h[(0, 3)] = ray[0];
+        h[(0, 4)] = ray[1];
+        h[(0, 5)] = ray[2];
 
         let z_pred = (h * self.state)[0];
         let innov = radial_velocity_world_mps - z_pred;
@@ -422,6 +448,10 @@ impl CvEkfTrack {
         let r_var = (meas_doppler_std * meas_doppler_std).max(1e-9);
         let s = (h * p_ht)[0] + r_var;
         if s <= 1e-12 || !s.is_finite() {
+            return;
+        }
+        // 4-sigma Mahalanobis outlier gate
+        if innov * innov > 16.0 * s {
             return;
         }
         let k: SVector<f64, 6> = p_ht / s;
@@ -503,6 +533,7 @@ pub struct MultiTargetCvEkf {
     next_id: u32,
     last_time_s: Option<f64>,
     matched_track: Vec<bool>,
+    radar_matched: Vec<bool>,
 }
 
 impl MultiTargetCvEkf {
@@ -514,6 +545,7 @@ impl MultiTargetCvEkf {
             next_id: 1,
             last_time_s: None,
             matched_track: Vec::with_capacity(MAX_TRACKED_OBSTACLES),
+            radar_matched: Vec::with_capacity(MAX_TRACKED_OBSTACLES),
         }
     }
 
@@ -551,6 +583,8 @@ impl MultiTargetCvEkf {
         let gate_sq = self.config.association_gate_m * self.config.association_gate_m;
         self.matched_track.clear();
         self.matched_track.resize(self.tracks.len(), false);
+        self.radar_matched.clear();
+        self.radar_matched.resize(self.tracks.len(), false);
 
         // 2. Associate ROI clusters (3D position updates)
         for cluster in clusters {
@@ -592,6 +626,7 @@ impl MultiTargetCvEkf {
                     &self.config,
                 ));
                 self.matched_track.push(true);
+                self.radar_matched.push(false);
             }
         }
 
@@ -602,20 +637,36 @@ impl MultiTargetCvEkf {
                 det.position_world[1] as f64,
                 det.position_world[2] as f64,
             ];
-            let ray = [
+            let raw_ray = [
                 det.unit_ray_world[0] as f64,
                 det.unit_ray_world[1] as f64,
                 det.unit_ray_world[2] as f64,
             ];
             let vr = det.radial_velocity_world_mps as f64;
-            if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() || !vr.is_finite()
+            if !pos[0].is_finite()
+                || !pos[1].is_finite()
+                || !pos[2].is_finite()
+                || !raw_ray[0].is_finite()
+                || !raw_ray[1].is_finite()
+                || !raw_ray[2].is_finite()
+                || !vr.is_finite()
             {
                 continue;
             }
+            let norm_sq =
+                raw_ray[0] * raw_ray[0] + raw_ray[1] * raw_ray[1] + raw_ray[2] * raw_ray[2];
+            if norm_sq < 1e-12 {
+                continue;
+            }
+            let inv_n = 1.0 / norm_sq.sqrt();
+            let ray = [raw_ray[0] * inv_n, raw_ray[1] * inv_n, raw_ray[2] * inv_n];
 
             let mut best_idx = None;
             let mut best_d_sq = gate_sq;
             for (ti, tr) in self.tracks.iter().enumerate() {
+                if self.radar_matched[ti] {
+                    continue;
+                }
                 let p = tr.position();
                 let dx = p[0] - pos[0];
                 let dy = p[1] - pos[1];
@@ -629,6 +680,7 @@ impl MultiTargetCvEkf {
 
             if let Some(ti) = best_idx {
                 self.matched_track[ti] = true;
+                self.radar_matched[ti] = true;
                 let tr = &mut self.tracks[ti];
                 tr.update_position(pos, self.config.meas_pos_std * 1.5);
                 tr.update_doppler(ray, vr, self.config.meas_doppler_std);
@@ -648,6 +700,7 @@ impl MultiTargetCvEkf {
                     &self.config,
                 ));
                 self.matched_track.push(true);
+                self.radar_matched.push(true);
             }
         }
 
@@ -694,5 +747,62 @@ impl MultiTargetCvEkf {
     ) {
         self.write_snapshot(timestamp_s, producer.write_slot());
         producer.publish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roi_cluster_scratch_preserves_capacity_after_clone() {
+        let mut scratch = RoiClusterScratch::with_capacity(128).clone();
+        let pts = [[0.0_f32, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0]];
+        let mut out = Vec::new();
+        scratch.cluster_points_into(&pts, &RoiClusterConfig::default(), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].point_count, 3);
+    }
+
+    #[test]
+    fn ekf_doppler_gates_nan_zero_and_repeated_radar_hits() {
+        let mut ekf = MultiTargetCvEkf::new(CvEkfConfig {
+            min_hits_to_confirm: 1,
+            ..Default::default()
+        });
+        let cluster = [RoiCluster {
+            centroid: [0.5, 0.0, 0.5],
+            radius: 0.1,
+            point_count: 5,
+        }];
+        ekf.update(&cluster, &[], 0.0);
+
+        // NaN and zero ray updates must leave state finite and unchanged
+        ekf.tracks[0].update_doppler([0.0, 0.0, 0.0], 1.0, 0.1);
+        ekf.tracks[0].update_doppler([f64::NAN, 0.0, 0.0], 1.0, 0.1);
+        assert_eq!(ekf.tracks[0].velocity(), [0.0, 0.0, 0.0]);
+
+        // 10 repeated radar detections at identical pose in one frame should only update the track once
+        let dets = vec![
+            CompensatedRadarDetection {
+                position_world: [0.5, 0.0, 0.5],
+                unit_ray_world: [1.0, 0.0, 0.0],
+                radial_velocity_world_mps: 1.0,
+                rcs_dbsm: 20.0,
+            };
+            10
+        ];
+        ekf.update(&[], &dets, 0.03);
+        let vx_after_10 = ekf.tracks[0].velocity()[0];
+        let p_vx_after_10 = ekf.tracks[0].cov[(3, 3)];
+
+        let mut ekf_single = MultiTargetCvEkf::new(CvEkfConfig {
+            min_hits_to_confirm: 1,
+            ..Default::default()
+        });
+        ekf_single.update(&cluster, &[], 0.0);
+        ekf_single.update(&[], &dets[..1], 0.03);
+        assert!((vx_after_10 - ekf_single.tracks[0].velocity()[0]).abs() < 1e-12);
+        assert!((p_vx_after_10 - ekf_single.tracks[0].cov[(3, 3)]).abs() < 1e-12);
     }
 }

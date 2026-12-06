@@ -434,3 +434,75 @@ fn trajectory_resolution_rejects_unknown_robot_or_wrong_seed() {
         Err(IoError::JointCountMismatch { .. })
     ));
 }
+
+#[test]
+fn multi_robot_prefixed_frames_do_not_hijack_unprefixed_robot_and_groups_upsert() {
+    let mut world = WorldSpec::new("prefix_isolation_cell");
+    world.robots.push(RobotSpec {
+        uid: "arm_unprefixed".into(),
+        label: "Arm 0".into(),
+        prefix: "".into(),
+        priority: 0,
+        active_group: None,
+        tcp_frame_name: Some("arm0_tcp".into()),
+        tcp_parent_frame: Some("wrist_link".into()),
+        color_rgba: None,
+        q_start: Vec::new(),
+        source: RobotSourceSpec::Inline {
+            urdf_xml: ARM_4DOF_URDF.into(),
+            srdf_xml: None,
+        },
+        base_pose: PoseSpec::from_xyz([-1.0, 0.0, 0.0]),
+        tcp_offset: Some(PoseSpec::from_xyz([0.0, 0.0, 0.05])),
+        tool_payload: None,
+    });
+    world.robots.push(RobotSpec {
+        uid: "arm_prefixed".into(),
+        label: "Arm 1".into(),
+        prefix: "r2_".into(),
+        priority: 1,
+        active_group: None,
+        tcp_frame_name: Some("r2_tcp".into()),
+        tcp_parent_frame: Some("wrist_link".into()),
+        color_rgba: None,
+        q_start: Vec::new(),
+        source: RobotSourceSpec::Inline {
+            urdf_xml: ARM_4DOF_URDF.into(),
+            srdf_xml: None,
+        },
+        base_pose: PoseSpec::from_xyz([1.0, 0.0, 0.0]),
+        tcp_offset: Some(PoseSpec::from_xyz([0.0, 0.0, 0.05])),
+        tool_payload: Some(ToolPayloadSpec {
+            name: "r2_tool".into(),
+            parent_link: Some("wrist_link".into()),
+            mass: 0.2,
+            safety_margin: None,
+            activation_distance: None,
+            touch_links: vec!["wrist_link".into()],
+            local_pose: PoseSpec::from_xyz([0.0, 0.0, 0.05]),
+            shape: ShapeSpec::Sphere { radius: 0.03 },
+        }),
+    });
+
+    let compiled = world.compile().expect("should compile prefix test cell");
+    let model = compiled.scene.model();
+    let r2_wrist = model.link_by_name("r2_wrist_link").unwrap();
+    let r2_idx = compiled.robot_by_uid["arm_prefixed"];
+    let r2_tcp_fid = compiled.robots[r2_idx].tcp_frame_id;
+    assert_eq!(
+        model.frame_graph().node(r2_tcp_fid).unwrap().associated_link,
+        Some(r2_wrist),
+        "Robot 1 TCP must attach to r2_wrist_link, not Robot 0's unprefixed wrist_link"
+    );
+
+    let r2_payload = &compiled.scene.env().attached_payloads()[0];
+    assert_eq!(r2_payload.parent_link, r2_wrist);
+    assert_eq!(r2_payload.touch_links, vec![r2_wrist]);
+
+    let r2_group = model.group_by_name("r2").unwrap();
+    assert_eq!(
+        r2_group.end_effectors,
+        vec![r2_tcp_fid],
+        "PlanningGroup lookup must return the upserted group containing the custom TCP"
+    );
+}

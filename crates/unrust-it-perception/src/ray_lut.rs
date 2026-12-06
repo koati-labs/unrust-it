@@ -14,6 +14,8 @@ pub struct RayLutF32 {
     pub width: usize,
     /// Logical grid height (image rows or LiDAR vertical rings).
     pub height: usize,
+    /// Pixel decimation stride used when building this LUT (`1` if full-resolution or LiDAR).
+    pub stride: usize,
     /// Logical number of rays (`width * height`).
     pub len: usize,
     /// Padded array length (`len.next_multiple_of(8)`).
@@ -76,6 +78,7 @@ impl RayLutF32 {
         Ok(Self {
             width,
             height,
+            stride,
             len,
             padded_len,
             dir_x,
@@ -115,6 +118,7 @@ impl RayLutF32 {
         Ok(Self {
             width,
             height,
+            stride: 1,
             len,
             padded_len,
             dir_x,

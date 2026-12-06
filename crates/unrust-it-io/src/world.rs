@@ -400,8 +400,8 @@ impl WorldSpec {
                 let prefixed = format!("{}{pname}", robot.prefix);
                 model
                     .frame_graph()
-                    .find_by_name(pname)
-                    .or_else(|| model.frame_graph().find_by_name(&prefixed))
+                    .find_by_name(&prefixed)
+                    .or_else(|| model.frame_graph().find_by_name(pname))
                     .ok_or_else(|| IoError::UnknownFrame {
                         robot_uid: robot.uid.clone(),
                         frame: pname.clone(),
@@ -437,8 +437,8 @@ impl WorldSpec {
                 let parent_link = if let Some(ref plink) = tool.parent_link {
                     let prefixed = format!("{}{plink}", robot.prefix);
                     model
-                        .link_by_name(plink)
-                        .or_else(|| model.link_by_name(&prefixed))
+                        .link_by_name(&prefixed)
+                        .or_else(|| model.link_by_name(plink))
                         .ok_or_else(|| IoError::UnknownLink(plink.clone()))?
                 } else {
                     *handle.links.last().ok_or_else(|| {
@@ -464,8 +464,8 @@ impl WorldSpec {
                     for tlink in &tool.touch_links {
                         let prefixed = format!("{}{tlink}", robot.prefix);
                         let lid = model
-                            .link_by_name(tlink)
-                            .or_else(|| model.link_by_name(&prefixed))
+                            .link_by_name(&prefixed)
+                            .or_else(|| model.link_by_name(tlink))
                             .ok_or_else(|| IoError::UnknownLink(tlink.clone()))?;
                         touch_links.push(lid);
                     }

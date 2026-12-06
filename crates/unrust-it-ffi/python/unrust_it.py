@@ -176,6 +176,8 @@ class UnrustContext:
         self.close()
 
     def forward_kinematics_ee(self, q: Sequence[float]) -> Tuple[float, ...]:
+        if len(q) != self.nq:
+            raise ValueError(f"q length {len(q)} does not match expected nq={self.nq}")
         arr = (ctypes.c_double * len(q))(*q)
         out = (ctypes.c_double * 7)()
         rc = self._lib.unrust_forward_kinematics_ee(self._ptr, arr, len(q), out)
@@ -183,7 +185,40 @@ class UnrustContext:
             raise RuntimeError(f"unrust_forward_kinematics_ee failed with code {rc}")
         return tuple(float(v) for v in out)
 
+    def solve_ik_ee(
+        self,
+        target_pose_7: Sequence[float],
+        q_seed: Sequence[float],
+        max_iterations: int = 80,
+        tolerance: float = 1e-4,
+    ) -> List[float]:
+        if len(target_pose_7) != 7:
+            raise ValueError(
+                f"target_pose_7 must have 7 elements [x,y,z,qx,qy,qz,qw], got {len(target_pose_7)}"
+            )
+        if len(q_seed) != self.nq:
+            raise ValueError(
+                f"q_seed length {len(q_seed)} does not match expected nq={self.nq}"
+            )
+        pose_arr = (ctypes.c_double * 7)(*target_pose_7)
+        seed_arr = (ctypes.c_double * self.nq)(*q_seed)
+        out = (ctypes.c_double * self.nq)()
+        rc = self._lib.unrust_solve_ik_ee(
+            self._ptr,
+            pose_arr,
+            seed_arr,
+            self.nq,
+            max(1, int(max_iterations)),
+            float(tolerance),
+            out,
+        )
+        if rc != 0:
+            raise RuntimeError(f"unrust_solve_ik_ee failed with code {rc}")
+        return [float(v) for v in out]
+
     def is_collision_free(self, q: Sequence[float]) -> bool:
+        if len(q) != self.nq:
+            raise ValueError(f"q length {len(q)} does not match expected nq={self.nq}")
         arr = (ctypes.c_double * len(q))(*q)
         free = ctypes.c_int32(0)
         rc = self._lib.unrust_is_collision_free(self._ptr, arr, len(q), ctypes.byref(free))
@@ -218,13 +253,29 @@ class UnrustContext:
         dq_ref: Sequence[float],
         kp: float = 4.0,
     ) -> List[float]:
-        qc = (ctypes.c_double * len(q_current))(*q_current)
-        dqc = (ctypes.c_double * len(dq_current))(*dq_current)
-        qr = (ctypes.c_double * len(q_ref))(*q_ref)
-        dqr = (ctypes.c_double * len(dq_ref))(*dq_ref)
+        if len(q_current) != self.nq:
+            raise ValueError(
+                f"q_current length {len(q_current)} does not match expected nq={self.nq}"
+            )
+        if len(q_ref) != self.nq:
+            raise ValueError(
+                f"q_ref length {len(q_ref)} does not match expected nq={self.nq}"
+            )
+        if len(dq_current) != self.nv:
+            raise ValueError(
+                f"dq_current length {len(dq_current)} does not match expected nv={self.nv}"
+            )
+        if len(dq_ref) != self.nv:
+            raise ValueError(
+                f"dq_ref length {len(dq_ref)} does not match expected nv={self.nv}"
+            )
+        qc = (ctypes.c_double * self.nq)(*q_current)
+        dqc = (ctypes.c_double * self.nv)(*dq_current)
+        qr = (ctypes.c_double * self.nq)(*q_ref)
+        dqr = (ctypes.c_double * self.nv)(*dq_ref)
         out = (ctypes.c_double * self.nv)()
         rc = self._lib.unrust_servo_step_joint_ref(
-            self._ptr, qc, dqc, qr, dqr, len(q_current), len(dq_current), kp, out
+            self._ptr, qc, dqc, qr, dqr, self.nq, self.nv, kp, out
         )
         if rc != 0:
             raise RuntimeError(f"unrust_servo_step_joint_ref failed with code {rc}")

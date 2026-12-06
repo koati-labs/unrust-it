@@ -892,11 +892,11 @@ fn resolve_tcp_frame(
     };
     let graph = model.frame_graph();
     let prefixed = format!("{prefix}{name}");
-    if let Some(fid) = graph.find_by_name(name) {
-        return Ok((fid, name.to_string()));
-    }
     if let Some(fid) = graph.find_by_name(&prefixed) {
         return Ok((fid, prefixed));
+    }
+    if let Some(fid) = graph.find_by_name(name) {
+        return Ok((fid, name.to_string()));
     }
     Err(IoError::UnknownFrame {
         robot_uid: robot_uid.to_string(),
@@ -920,8 +920,8 @@ fn resolve_reference_pose(
             let graph = model.frame_graph();
             let prefixed = format!("{prefix}{name}");
             let fid = graph
-                .find_by_name(name)
-                .or_else(|| graph.find_by_name(&prefixed))
+                .find_by_name(&prefixed)
+                .or_else(|| graph.find_by_name(name))
                 .ok_or_else(|| IoError::UnknownFrame {
                     robot_uid: robot_uid.to_string(),
                     frame: name.clone(),

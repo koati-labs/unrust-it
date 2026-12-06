@@ -358,7 +358,9 @@ pub fn add_urdf_to_scene_with_options(
         if !link_geoms.contains_key(&parsed.child_link) {
             return Err(UrdfError::UnknownLink(parsed.child_link));
         }
-        child_links.insert(parsed.child_link.clone());
+        if !child_links.insert(parsed.child_link.clone()) {
+            return Err(UrdfError::InvalidKinematicTree);
+        }
         joints_by_parent
             .entry(parsed.parent_link.clone())
             .or_default()
@@ -384,6 +386,7 @@ pub fn add_urdf_to_scene_with_options(
     let mut created_links = Vec::new();
     let mut actuated_joints = Vec::new();
     let mut q_indices = Vec::new();
+    let mut v_indices = Vec::new();
     let mut leaf_frames = Vec::new();
 
     // 4. Traverse kinematic tree in topological order (BFS from roots)
@@ -421,6 +424,9 @@ pub fn add_urdf_to_scene_with_options(
         let parent_link_id = link_id_map[&parent_raw];
         if let Some(children) = joints_by_parent.get(&parent_raw) {
             for joint in children {
+                if link_id_map.contains_key(&joint.child_link) {
+                    return Err(UrdfError::InvalidKinematicTree);
+                }
                 let prefixed_link = format!("{prefix}{}", joint.child_link);
                 let prefixed_joint = format!("{prefix}{}", joint.name);
                 let geom_opt = link_geoms.get(&joint.child_link).and_then(|g| g.clone());
@@ -437,10 +443,16 @@ pub fn add_urdf_to_scene_with_options(
                     bounding_radius,
                 )?;
 
-                if let Some(q_idx) = model.joint(joint_id).q_index {
+                let j_spec = model.joint(joint_id);
+                if let Some(q_idx) = j_spec.q_index {
                     actuated_joints.push(joint_id);
                     for off in 0..joint.joint_type.nq() {
                         q_indices.push(q_idx + off);
+                    }
+                }
+                if let Some(v_idx) = j_spec.v_index {
+                    for off in 0..joint.joint_type.nv() {
+                        v_indices.push(v_idx + off);
                     }
                 }
 
@@ -490,6 +502,7 @@ pub fn add_urdf_to_scene_with_options(
         name: group_name,
         joints: actuated_joints.clone(),
         q_indices: q_indices.clone(),
+        v_indices,
         active_links: created_links.clone(),
         end_effectors: leaf_frames,
     };
@@ -565,6 +578,7 @@ pub fn apply_srdf_str(
 
         let mut joints = Vec::new();
         let mut q_indices = Vec::new();
+        let mut v_indices = Vec::new();
         let mut active_links = Vec::new();
         let mut end_effectors = Vec::new();
 
@@ -595,6 +609,9 @@ pub fn apply_srdf_str(
                 }
                 curr = model.link(lid).parent_link;
             }
+            if chain_links.last() != Some(&base_id) {
+                return Err(UrdfError::InvalidKinematicTree);
+            }
             chain_links.reverse();
 
             for &lid in &chain_links {
@@ -603,10 +620,18 @@ pub fn apply_srdf_str(
                 }
                 if lid != base_id {
                     let jid = model.link(lid).parent_joint;
-                    if let Some(q_idx) = model.joint(jid).q_index {
+                    let j_spec = model.joint(jid);
+                    if let Some(q_idx) = j_spec.q_index {
                         if !joints.contains(&jid) {
                             joints.push(jid);
-                            q_indices.push(q_idx);
+                            for off in 0..j_spec.joint_type.nq() {
+                                q_indices.push(q_idx + off);
+                            }
+                            if let Some(v_idx) = j_spec.v_index {
+                                for off in 0..j_spec.joint_type.nv() {
+                                    v_indices.push(v_idx + off);
+                                }
+                            }
                         }
                     }
                 }
@@ -631,7 +656,14 @@ pub fn apply_srdf_str(
             if let Some(q_idx) = j_spec.q_index {
                 if !joints.contains(&jid) {
                     joints.push(jid);
-                    q_indices.push(q_idx);
+                    for off in 0..j_spec.joint_type.nq() {
+                        q_indices.push(q_idx + off);
+                    }
+                    if let Some(v_idx) = j_spec.v_index {
+                        for off in 0..j_spec.joint_type.nv() {
+                            v_indices.push(v_idx + off);
+                        }
+                    }
                 }
             }
             if !active_links.contains(&j_spec.child_link) {
@@ -652,10 +684,18 @@ pub fn apply_srdf_str(
                 active_links.push(lid);
             }
             let jid = model.link(lid).parent_joint;
-            if let Some(q_idx) = model.joint(jid).q_index {
+            let j_spec = model.joint(jid);
+            if let Some(q_idx) = j_spec.q_index {
                 if !joints.contains(&jid) {
                     joints.push(jid);
-                    q_indices.push(q_idx);
+                    for off in 0..j_spec.joint_type.nq() {
+                        q_indices.push(q_idx + off);
+                    }
+                    if let Some(v_idx) = j_spec.v_index {
+                        for off in 0..j_spec.joint_type.nv() {
+                            v_indices.push(v_idx + off);
+                        }
+                    }
                 }
             }
         }
@@ -675,10 +715,20 @@ pub fn apply_srdf_str(
                 .cloned()
                 .ok_or_else(|| UrdfError::UnknownGroup(sub_raw.to_string()))?;
 
-            for (&j, &q_idx) in sub_group.joints.iter().zip(&sub_group.q_indices) {
+            for &j in &sub_group.joints {
                 if !joints.contains(&j) {
                     joints.push(j);
-                    q_indices.push(q_idx);
+                    let j_spec = model.joint(j);
+                    if let Some(q_idx) = j_spec.q_index {
+                        for off in 0..j_spec.joint_type.nq() {
+                            q_indices.push(q_idx + off);
+                        }
+                    }
+                    if let Some(v_idx) = j_spec.v_index {
+                        for off in 0..j_spec.joint_type.nv() {
+                            v_indices.push(v_idx + off);
+                        }
+                    }
                 }
             }
             for &l in &sub_group.active_links {
@@ -703,6 +753,7 @@ pub fn apply_srdf_str(
             name: group_name,
             joints,
             q_indices,
+            v_indices,
             active_links,
             end_effectors,
         };
@@ -1696,5 +1747,70 @@ mod tests {
         assert!(matches!(missing, Err(UrdfError::Io(_))));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_cyclic_urdf_even_with_valid_root_and_captures_planar_srdf_q_indices() {
+        let cyclic_urdf = r#"
+        <robot name="cyclic">
+          <link name="root_link"/>
+          <link name="a"/>
+          <link name="b"/>
+          <joint name="j_root_a" type="fixed">
+            <parent link="root_link"/>
+            <child link="a"/>
+          </joint>
+          <joint name="j_ab" type="revolute">
+            <parent link="a"/>
+            <child link="b"/>
+            <axis xyz="0 0 1"/>
+          </joint>
+          <joint name="j_ba" type="revolute">
+            <parent link="b"/>
+            <child link="a"/>
+            <axis xyz="0 0 1"/>
+          </joint>
+        </robot>
+        "#;
+        let err = load_urdf_str(cyclic_urdf);
+        assert!(matches!(err, Err(UrdfError::InvalidKinematicTree)));
+
+        let planar_urdf = r#"
+        <robot name="mobile_arm">
+          <link name="world_anchor"/>
+          <link name="chassis"/>
+          <link name="arm_link"/>
+          <joint name="base_planar" type="planar" drive="diff_drive">
+            <parent link="world_anchor"/>
+            <child link="chassis"/>
+          </joint>
+          <joint name="j_shoulder" type="revolute">
+            <parent link="chassis"/>
+            <child link="arm_link"/>
+            <axis xyz="0 0 1"/>
+          </joint>
+        </robot>
+        "#;
+        let (mut model, mut env, _) = load_urdf_str(planar_urdf).unwrap();
+        assert_eq!(model.nq(), 4);
+
+        let srdf_xml = r#"
+        <robot name="mobile_arm">
+          <group name="base_only">
+            <joint name="base_planar"/>
+          </group>
+          <group name="whole_body">
+            <group name="base_only"/>
+            <joint name="j_shoulder"/>
+          </group>
+          <group name="via_chain">
+            <chain base_link="world_anchor" tip_link="arm_link"/>
+          </group>
+        </robot>
+        "#;
+        let srdf = apply_srdf_str(&mut model, &mut env, srdf_xml, "").unwrap();
+        assert_eq!(srdf.groups[0].q_indices, vec![0, 1, 2]);
+        assert_eq!(srdf.groups[1].q_indices, vec![3, 0, 1, 2]);
+        assert_eq!(srdf.groups[2].q_indices, vec![0, 1, 2, 3]);
     }
 }

@@ -2,7 +2,7 @@
 //! and task-space orientation/pose constraints.
 
 use crate::kinematics::{KinematicsError, TransformBuffer};
-use crate::robot::{FrameId, JointType, MultiRobotModel, RobotError};
+use crate::robot::{FrameId, MultiRobotModel, RobotError};
 use nalgebra::{DMatrix, DVector, Isometry3, Point3};
 
 /// A differentiable holonomic constraint manifold $\mathcal{M} = \{ q \in \mathcal{C} \mid F(q) = \mathbf{0} \}$.
@@ -18,7 +18,7 @@ pub trait ConstraintManifold: Send + Sync {
         out_residual: &mut DVector<f64>,
     ) -> Result<(), KinematicsError>;
 
-    /// Evaluates the $m \times N_{\text{dof}}$ constraint Jacobian $J_F(q) = \frac{\partial F}{\partial q}$.
+    /// Evaluates the $m \times n_v$ constraint Jacobian $J_F(q) = \frac{\partial F}{\partial v}$.
     fn jacobian(
         &self,
         model: &MultiRobotModel,
@@ -26,8 +26,9 @@ pub trait ConstraintManifold: Send + Sync {
         out_jacobian: &mut DMatrix<f64>,
     ) -> Result<(), KinematicsError>;
 
-    /// Projects an ambient configuration `q_inout` onto the constraint manifold $\mathcal{M}$
-    /// using Damped Least-Squares Newton-Raphson retraction.
+    /// Projects an ambient configuration `q_inout` (`nq`) onto the constraint manifold $\mathcal{M}$
+    /// using Damped Least-Squares Newton-Raphson retraction integrated on the Lie group via
+    /// [`MultiRobotModel::integrate_velocity`].
     fn project(
         &self,
         model: &MultiRobotModel,
@@ -36,11 +37,12 @@ pub trait ConstraintManifold: Send + Sync {
         tolerance: f64,
         max_iterations: usize,
     ) -> Result<(), KinematicsError> {
-        let dof = model.dof();
-        if q_inout.len() != dof {
+        let nq = model.nq();
+        let nv = model.nv();
+        if q_inout.len() != nq {
             return Err(KinematicsError::InvalidConfiguration(
                 RobotError::WrongDof {
-                    expected: dof,
+                    expected: nq,
                     actual: q_inout.len(),
                 },
             ));
@@ -51,7 +53,8 @@ pub trait ConstraintManifold: Send + Sync {
         }
 
         let mut residual = DVector::<f64>::zeros(m);
-        let mut j_mat = DMatrix::<f64>::zeros(m, dof);
+        let mut j_mat = DMatrix::<f64>::zeros(m, nv);
+        let mut q_next = vec![0.0; nq];
         let damping_sq = 1e-4;
 
         for _ in 0..max_iterations {
@@ -63,7 +66,7 @@ pub trait ConstraintManifold: Send + Sync {
 
             self.jacobian(model, buf, &mut j_mat)?;
 
-            // Solve (J_F * J_F^T + lambda^2 * I) * y = -F(q), dq = J_F^T * y
+            // Solve (J_F * J_F^T + lambda^2 * I) * y = -F(q), dv = J_F^T * y
             let mut gram = &j_mat * j_mat.transpose();
             for r in 0..m {
                 gram[(r, r)] += damping_sq;
@@ -72,24 +75,16 @@ pub trait ConstraintManifold: Send + Sync {
                 return Err(KinematicsError::TargetUnreachable);
             };
             let y = chol.solve(&(-&residual));
-            let mut dq = j_mat.transpose() * y;
+            let mut dv = j_mat.transpose() * y;
 
             let max_step = 0.35;
-            let dq_inf = dq.amax();
-            if dq_inf > max_step {
-                dq *= max_step / dq_inf;
+            let dv_inf = dv.amax();
+            if dv_inf > max_step {
+                dv *= max_step / dv_inf;
             }
 
-            for (k, lim) in model.dof_limits().iter().enumerate() {
-                let next_val = q_inout[k] + dq[k];
-                let joint = model.joint(model.actuated_joint(k));
-                q_inout[k] = if matches!(joint.joint_type, JointType::Continuous { .. }) {
-                    (next_val + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
-                        - std::f64::consts::PI
-                } else {
-                    lim.position.clamp(next_val)
-                };
-            }
+            model.integrate_velocity(q_inout, dv.as_slice(), 1.0, &mut q_next);
+            q_inout.copy_from_slice(&q_next);
         }
 
         model.forward_kinematics(q_inout, buf)?;
@@ -193,7 +188,15 @@ impl ConstraintManifold for ClosedChainGraspConstraint {
         buf: &TransformBuffer,
         out_jacobian: &mut DMatrix<f64>,
     ) -> Result<(), KinematicsError> {
-        let dof = model.dof();
+        let nv = model.nv();
+        let m_req = self.constraint_dim();
+        if out_jacobian.nrows() < m_req || out_jacobian.ncols() < nv {
+            return Err(KinematicsError::InvalidJacobianShape {
+                actual_rows: out_jacobian.nrows(),
+                actual_cols: out_jacobian.ncols(),
+                expected_cols: nv,
+            });
+        }
         let Some(node_a) = model.frame_graph().node(self.frame_a) else {
             return Err(KinematicsError::InvalidFrameOrLink);
         };
@@ -207,20 +210,20 @@ impl ConstraintManifold for ClosedChainGraspConstraint {
         let p_b_des = Point3::from(t_w_b_desired.translation.vector);
 
         out_jacobian.fill(0.0);
-        for q_idx in 0..dof {
+        for v_idx in 0..nv {
             let col_b = match node_b.associated_link {
-                Some(link_b) => model.point_screw_column(buf, link_b, &p_b, q_idx),
+                Some(link_b) => model.point_screw_column(buf, link_b, &p_b, v_idx),
                 None => [0.0; 6],
             };
             let col_a = match node_a.associated_link {
-                Some(link_a) => model.point_screw_column(buf, link_a, &p_b_des, q_idx),
+                Some(link_a) => model.point_screw_column(buf, link_a, &p_b_des, v_idx),
                 None => [0.0; 6],
             };
 
             let mut row = 0;
             for (dim, &active) in self.active_dims.iter().enumerate() {
                 if active {
-                    out_jacobian[(row, q_idx)] = col_b[dim] - col_a[dim];
+                    out_jacobian[(row, v_idx)] = col_b[dim] - col_a[dim];
                     row += 1;
                 }
             }

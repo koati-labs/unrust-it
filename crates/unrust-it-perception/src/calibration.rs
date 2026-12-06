@@ -512,21 +512,21 @@ impl MountedSensor {
         tf_buf: &TransformBuffer,
         dq: &[f64],
     ) -> Result<Vector3<f64>, PerceptionError> {
-        let dof = model.dof();
-        if dq.len() != dof {
+        let nv = model.nv();
+        if dq.len() != nv {
             return Err(PerceptionError::Robot(unrust_it::RobotError::WrongDof {
-                expected: dof,
+                expected: nv,
                 actual: dq.len(),
             }));
         }
         if self.parent_link.is_none() {
             return Ok(Vector3::zeros());
         }
-        let mut jac = DMatrix::zeros(6, dof);
+        let mut jac = DMatrix::zeros(6, nv);
         self.linear_velocity_world_with_scratch(model, tf_buf, dq, &mut jac)
     }
 
-    /// Zero-allocation variant of [`Self::linear_velocity_world`] using a caller-owned `6 × dof`
+    /// Zero-allocation variant of [`Self::linear_velocity_world`] using a caller-owned `6 × nv`
     /// Jacobian scratchpad.
     pub fn linear_velocity_world_with_scratch(
         &self,
@@ -535,10 +535,10 @@ impl MountedSensor {
         dq: &[f64],
         jac_scratch: &mut DMatrix<f64>,
     ) -> Result<Vector3<f64>, PerceptionError> {
-        let dof = model.dof();
-        if dq.len() != dof {
+        let nv = model.nv();
+        if dq.len() != nv {
             return Err(PerceptionError::Robot(unrust_it::RobotError::WrongDof {
-                expected: dof,
+                expected: nv,
                 actual: dq.len(),
             }));
         }
@@ -549,7 +549,7 @@ impl MountedSensor {
         let mut vx = 0.0_f64;
         let mut vy = 0.0_f64;
         let mut vz = 0.0_f64;
-        for col in 0..dof {
+        for col in 0..nv {
             let dqk = dq[col];
             vx += jac_scratch[(0, col)] * dqk;
             vy += jac_scratch[(1, col)] * dqk;

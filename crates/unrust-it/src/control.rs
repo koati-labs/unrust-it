@@ -7,7 +7,9 @@ use crate::collision::{
 };
 use crate::kinematics::KinematicsError;
 use crate::manifold::ConstraintManifold;
-use crate::robot::{FrameId, LinkId, MultiRobotModel, PlanningGroup, RobotError, RobotId};
+use crate::robot::{
+    FrameId, JointType, LinkId, MultiRobotModel, PlanarDrive, PlanningGroup, RobotError, RobotId,
+};
 use nalgebra::{DMatrix, DVector, Isometry3, Point3, SVector, Vector3};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -181,10 +183,10 @@ impl ReactiveServoConfig {
         self
     }
 
-    /// Restricts reactive velocity commands and CBF yielding to `group`'s DOFs on `model`.
+    /// Restricts reactive velocity commands and CBF yielding to `group`'s tangent velocity DOFs on `model`.
     pub fn with_planning_group(mut self, model: &MultiRobotModel, group: &PlanningGroup) -> Self {
-        let mut mask = vec![false; model.dof()];
-        for &idx in &group.q_indices {
+        let mut mask = vec![false; model.nv()];
+        for &idx in &group.v_indices {
             if idx < mask.len() {
                 mask[idx] = true;
             }
@@ -205,6 +207,7 @@ pub struct ReactiveServoController {
     j_tan_row: Vec<f64>,
     curl_dq: Vec<f64>,
     dq_scratch: Vec<f64>,
+    q_ref_scratch: Vec<f64>,
     j_full_buf: DMatrix<f64>,
     v_des_buf: Vec<f64>,
     j_task_buf: Vec<f64>,
@@ -229,7 +232,14 @@ impl ReactiveServoController {
         env: &CollisionEnvironment,
         config: ReactiveServoConfig,
     ) -> Self {
+        let nq = model.nq();
         let nv = model.nv();
+        let num_ackermann = model
+            .joints()
+            .iter()
+            .filter(|j| matches!(j.joint_type, JointType::Planar { drive: PlanarDrive::Ackermann { .. } }))
+            .count();
+        let cbf_cap = 64 + 2 * num_ackermann;
         Self {
             config,
             workspace: env.create_workspace(model),
@@ -238,6 +248,7 @@ impl ReactiveServoController {
             j_tan_row: vec![0.0; nv],
             curl_dq: vec![0.0; nv],
             dq_scratch: vec![0.0; nv],
+            q_ref_scratch: vec![0.0; nq],
             j_full_buf: DMatrix::zeros(6, nv),
             v_des_buf: Vec::with_capacity(24),
             j_task_buf: Vec::with_capacity(24 * nv),
@@ -246,10 +257,10 @@ impl ReactiveServoController {
             mf_res_buf: DVector::zeros(6),
             mf_jac_buf: DMatrix::zeros(6, nv),
             inv_dof_weights: vec![1.0; nv],
-            cbf_a_rows: Vec::with_capacity(64 * nv),
-            cbf_b_rhs: Vec::with_capacity(64),
-            cbf_a_winv_a: Vec::with_capacity(64),
-            cbf_lambdas: Vec::with_capacity(64),
+            cbf_a_rows: Vec::with_capacity(cbf_cap * nv),
+            cbf_b_rhs: Vec::with_capacity(cbf_cap),
+            cbf_a_winv_a: Vec::with_capacity(cbf_cap),
+            cbf_lambdas: Vec::with_capacity(cbf_cap),
             qp_p_box: vec![0.0; nv],
             lb: vec![0.0; nv],
             ub: vec![0.0; nv],
@@ -434,22 +445,83 @@ impl ReactiveServoController {
                         }
                     }
                     Some(indices) => {
-                        if q_ref.len() != indices.len() || dq_ref.len() != indices.len() {
+                        if q_ref.len() != indices.len() {
                             return Err(ControlError::Robot(RobotError::WrongDof {
                                 expected: indices.len(),
-                                actual: q_ref.len().min(dq_ref.len()),
+                                actual: q_ref.len(),
                             }));
                         }
-                        for (local_i, &k) in indices.iter().enumerate() {
-                            if k >= dof {
+                        self.q_ref_scratch.resize(nq, 0.0);
+                        self.q_ref_scratch.copy_from_slice(q_current);
+                        for (local_i, &qi) in indices.iter().enumerate() {
+                            if qi >= nq {
                                 return Err(ControlError::Robot(RobotError::WrongDof {
-                                    expected: dof,
-                                    actual: k + 1,
+                                    expected: nq,
+                                    actual: qi + 1,
                                 }));
                             }
-                            if is_active(k) {
-                                let err = model.dof_signed_diff(k, q_current[k], q_ref[local_i]);
-                                self.dq_scratch[k] = dq_ref[local_i] + kp * err;
+                            self.q_ref_scratch[qi] = q_ref[local_i];
+                        }
+                        self.curl_dq.resize(dof, 0.0);
+                        model.configuration_velocity_diff(
+                            q_current,
+                            &self.q_ref_scratch,
+                            &mut self.curl_dq,
+                        );
+
+                        let all_1dof = indices.iter().all(|&qi| {
+                            let j = model.joint(model.actuated_joint(qi));
+                            j.joint_type.nq() == 1 && j.joint_type.nv() == 1
+                        });
+                        if all_1dof {
+                            if dq_ref.len() != indices.len() {
+                                return Err(ControlError::Robot(RobotError::WrongDof {
+                                    expected: indices.len(),
+                                    actual: dq_ref.len(),
+                                }));
+                            }
+                            for (local_i, &qi) in indices.iter().enumerate() {
+                                if let Some(vi) = model.joint(model.actuated_joint(qi)).v_index {
+                                    if is_active(vi) {
+                                        self.dq_scratch[vi] =
+                                            dq_ref[local_i] + kp * self.curl_dq[vi];
+                                    }
+                                }
+                            }
+                        } else {
+                            let expected_nv: usize = model
+                                .joints()
+                                .iter()
+                                .filter(|j| {
+                                    j.q_index.is_some_and(|qi| {
+                                        (0..j.joint_type.nq())
+                                            .any(|off| indices.contains(&(qi + off)))
+                                    })
+                                })
+                                .map(|j| j.joint_type.nv())
+                                .sum();
+                            if dq_ref.len() != expected_nv {
+                                return Err(ControlError::Robot(RobotError::WrongDof {
+                                    expected: expected_nv,
+                                    actual: dq_ref.len(),
+                                }));
+                            }
+                            let mut v_cursor = 0usize;
+                            for j in model.joints() {
+                                let Some(qi) = j.q_index else { continue };
+                                let j_nq = j.joint_type.nq();
+                                if (0..j_nq).any(|off| indices.contains(&(qi + off))) {
+                                    if let Some(vi) = j.v_index {
+                                        for off in 0..j.joint_type.nv() {
+                                            let vk = vi + off;
+                                            if is_active(vk) {
+                                                self.dq_scratch[vk] =
+                                                    dq_ref[v_cursor] + kp * self.curl_dq[vk];
+                                            }
+                                            v_cursor += 1;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -537,7 +609,12 @@ impl ReactiveServoController {
                 self.rhs_buf[r] = self.v_des_buf[r] - j_dq;
                 for c in 0..=r {
                     let row_c = &self.j_task_buf[c * dof..(c + 1) * dof];
-                    let dot: f64 = row_r.iter().zip(row_c.iter()).map(|(&a, &b)| a * b).sum();
+                    let dot: f64 = row_r
+                        .iter()
+                        .zip(row_c.iter())
+                        .zip(self.inv_dof_weights.iter())
+                        .map(|((&a, &b), &iw)| a * b * iw)
+                        .sum();
                     let val = if r == c { dot + lam_sq } else { dot };
                     self.gram_buf[r * m + c] = val;
                     self.gram_buf[c * m + r] = val;
@@ -548,8 +625,13 @@ impl ReactiveServoController {
                 for r in 0..m {
                     let y_r = self.rhs_buf[r];
                     let row_r = &self.j_task_buf[r * dof..(r + 1) * dof];
-                    for (dst, &j) in self.dq_scratch.iter_mut().zip(row_r.iter()) {
-                        *dst += j * y_r;
+                    for ((dst, &j), &iw) in self
+                        .dq_scratch
+                        .iter_mut()
+                        .zip(row_r.iter())
+                        .zip(self.inv_dof_weights.iter())
+                    {
+                        *dst += iw * j * y_r;
                     }
                 }
             }
@@ -626,20 +708,77 @@ impl ReactiveServoController {
             let v_max = lim.max_velocity;
             let a_max = lim.max_acceleration;
             let joint = model.joint(model.v_joint(k));
-            let (pos_lb, pos_ub) = if joint.joint_type.nq() == 1 && joint.joint_type.nv() == 1 {
-                let qi = joint.q_index.unwrap();
-                let q_lim = model.dof_limits()[qi].position;
-                let lb = if q_lim.min.is_finite() {
-                    (q_lim.min - q_current[qi]) / dt
-                } else {
-                    -v_max
-                };
-                let ub = if q_lim.max.is_finite() {
-                    (q_lim.max - q_current[qi]) / dt
-                } else {
-                    v_max
-                };
-                (lb, ub)
+            let v_off = model.v_local_offset(k);
+            let (pos_lb, pos_ub) = if let Some(qi) = joint.q_index {
+                match joint.joint_type {
+                    JointType::Revolute { .. } | JointType::Prismatic { .. } => {
+                        let q_lim = model.dof_limits()[qi].position;
+                        let lb = if q_lim.min.is_finite() {
+                            (q_lim.min - q_current[qi]) / dt
+                        } else {
+                            -v_max
+                        };
+                        let ub = if q_lim.max.is_finite() {
+                            (q_lim.max - q_current[qi]) / dt
+                        } else {
+                            v_max
+                        };
+                        (lb, ub)
+                    }
+                    JointType::Planar {
+                        drive: PlanarDrive::Holonomic,
+                    } if v_off < 2 => {
+                        let q_lim = model.dof_limits()[qi + v_off].position;
+                        let lb = if q_lim.min.is_finite() {
+                            (q_lim.min - q_current[qi + v_off]) / dt
+                        } else {
+                            -v_max
+                        };
+                        let ub = if q_lim.max.is_finite() {
+                            (q_lim.max - q_current[qi + v_off]) / dt
+                        } else {
+                            v_max
+                        };
+                        (lb, ub)
+                    }
+                    JointType::Planar {
+                        drive: PlanarDrive::DiffDrive | PlanarDrive::Ackermann { .. },
+                    } if v_off == 0 => {
+                        let (sy, cy) = q_current[qi + 2].sin_cos();
+                        let x_lim = model.dof_limits()[qi].position;
+                        let y_lim = model.dof_limits()[qi + 1].position;
+                        let mut lb = -v_max;
+                        let mut ub = v_max;
+                        if cy.abs() > 1e-6 && x_lim.min.is_finite() && x_lim.max.is_finite() {
+                            let a = (x_lim.min - q_current[qi]) / (cy * dt);
+                            let b = (x_lim.max - q_current[qi]) / (cy * dt);
+                            lb = lb.max(a.min(b));
+                            ub = ub.min(a.max(b));
+                        }
+                        if sy.abs() > 1e-6 && y_lim.min.is_finite() && y_lim.max.is_finite() {
+                            let a = (y_lim.min - q_current[qi + 1]) / (sy * dt);
+                            let b = (y_lim.max - q_current[qi + 1]) / (sy * dt);
+                            lb = lb.max(a.min(b));
+                            ub = ub.min(a.max(b));
+                        }
+                        (lb, ub)
+                    }
+                    JointType::Floating if v_off < 3 => {
+                        let q_lim = model.dof_limits()[qi + v_off].position;
+                        let lb = if q_lim.min.is_finite() {
+                            (q_lim.min - q_current[qi + v_off]) / dt
+                        } else {
+                            -v_max
+                        };
+                        let ub = if q_lim.max.is_finite() {
+                            (q_lim.max - q_current[qi + v_off]) / dt
+                        } else {
+                            v_max
+                        };
+                        (lb, ub)
+                    }
+                    _ => (-v_max, v_max),
+                }
             } else {
                 (-v_max, v_max)
             };
@@ -819,6 +958,47 @@ impl ReactiveServoController {
             *dst += curl;
         }
 
+        // Inject Ackermann linear steering-curvature inequalities (±ω <= κ_max * |v_fwd|) into the QP
+        // as hard kinematic constraints (rho = 0).
+        let num_soft_cbf = self.cbf_b_rhs.len();
+        for joint in model.joints() {
+            let JointType::Planar {
+                drive:
+                    PlanarDrive::Ackermann {
+                        wheelbase,
+                        max_steer_rad,
+                    },
+            } = joint.joint_type
+            else {
+                continue;
+            };
+            let Some(vi) = joint.v_index else { continue };
+            if wheelbase <= 1e-6
+                || max_steer_rad.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3
+                || !is_active(vi)
+                || !is_active(vi + 1)
+            {
+                continue;
+            }
+            let kappa_max = max_steer_rad.abs().tan() / wheelbase;
+            let sign = if self.dq_scratch[vi] >= 0.0 { 1.0 } else { -1.0 };
+            let a_v = sign * kappa_max;
+            let a_winv_a = a_v * a_v * self.inv_dof_weights[vi] + self.inv_dof_weights[vi + 1];
+            if a_winv_a > 1e-12 {
+                self.j_dist_row.fill(0.0);
+                self.j_dist_row[vi] = a_v;
+                self.j_dist_row[vi + 1] = -1.0;
+                self.cbf_a_rows.extend_from_slice(&self.j_dist_row);
+                self.cbf_b_rhs.push(0.0);
+                self.cbf_a_winv_a.push(a_winv_a);
+
+                self.j_dist_row[vi + 1] = 1.0;
+                self.cbf_a_rows.extend_from_slice(&self.j_dist_row);
+                self.cbf_b_rhs.push(0.0);
+                self.cbf_a_winv_a.push(a_winv_a);
+            }
+        }
+
         // 6. Priority-weighted soft-slack QP-CBF with box bounds via Dykstra's projection in W-metric
         let num_cbf = self.cbf_b_rhs.len();
         let rho = self.config.qp_slack_reg.max(0.0);
@@ -840,8 +1020,9 @@ impl ReactiveServoController {
                     .map(|(&a, &v)| a * v)
                     .sum();
                 let y_dot_a = dot_curr - self.cbf_lambdas[i] * a_winv_a_raw;
+                let row_rho = if i < num_soft_cbf { rho } else { 0.0 };
                 let new_lambda =
-                    ((self.cbf_b_rhs[i] - y_dot_a) / (a_winv_a_raw + rho)).max(0.0);
+                    ((self.cbf_b_rhs[i] - y_dot_a) / (a_winv_a_raw + row_rho)).max(0.0);
                 let d_lam = new_lambda - self.cbf_lambdas[i];
                 if d_lam.abs() > 1e-12 {
                     for k in 0..dof {
@@ -868,6 +1049,30 @@ impl ReactiveServoController {
 
         for k in 0..dof {
             self.dq_scratch[k] = self.dq_scratch[k].clamp(self.lb[k], self.ub[k]);
+        }
+
+        for joint in model.joints() {
+            if let JointType::Planar {
+                drive:
+                    PlanarDrive::Ackermann {
+                        wheelbase,
+                        max_steer_rad,
+                    },
+            } = joint.joint_type
+            {
+                if let Some(vi) = joint.v_index {
+                    if wheelbase > 1e-6
+                        && max_steer_rad.abs() < std::f64::consts::FRAC_PI_2 - 1e-3
+                        && is_active(vi + 1)
+                    {
+                        let w_cap = (max_steer_rad.abs().tan() / wheelbase)
+                            * self.dq_scratch[vi].abs();
+                        self.dq_scratch[vi + 1] = self.dq_scratch[vi + 1]
+                            .clamp(-w_cap, w_cap)
+                            .clamp(self.lb[vi + 1], self.ub[vi + 1]);
+                    }
+                }
+            }
         }
 
         out_dq_cmd.copy_from_slice(&self.dq_scratch[..dof]);

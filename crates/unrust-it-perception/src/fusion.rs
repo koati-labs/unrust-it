@@ -163,6 +163,7 @@ impl WorldFusionEngine {
             )?;
         } else {
             self.fused_esdf.distances.copy_from_slice(&self.dyn_esdf.distances);
+            self.fused_esdf.bump_generation();
         }
 
         // 1 kHz near-field ROI clustering + 6-state CV-EKF tracking

@@ -2520,7 +2520,15 @@ impl CollisionEnvironment {
         // Compute upper bound on workspace displacement across all links & attached tools using Lipschitz lever arms
         let mut max_disp = 0.0_f64;
         for link_idx in 0..model.num_links() {
-            let disp = model.max_link_displacement(LinkId(link_idx as u16), q0, q1);
+            let lid = LinkId(link_idx as u16);
+            let mut disp = model.max_link_displacement(lid, q0, q1);
+            if let Some(geom) = self.link_geometry(lid) {
+                let extra_reach =
+                    (geom.max_extent_from_origin() - model.link(lid).bounding_radius).max(0.0);
+                if extra_reach > 0.0 {
+                    disp += rotational_reach_displacement(model, lid, extra_reach, q0, q1);
+                }
+            }
             if disp > max_disp {
                 max_disp = disp;
             }
@@ -2532,15 +2540,28 @@ impl CollisionEnvironment {
             let tool_reach = payload.local_pose.translation.vector.norm()
                 + payload.geometry.max_extent_from_origin();
             let mut disp = model.max_link_displacement(payload.parent_link, q0, q1);
-            if tool_reach > 0.0 {
-                for q_idx in 0..model.dof() {
-                    if model.is_dof_ancestor_of_link(payload.parent_link, q_idx) {
-                        let joint = model.joint(model.actuated_joint(q_idx));
-                        if !matches!(joint.joint_type, JointType::Prismatic { .. }) {
-                            disp += tool_reach * model.dof_distance(q_idx, q0[q_idx], q1[q_idx]);
-                        }
-                    }
+            if let Some(geom) = self.link_geometry(payload.parent_link) {
+                let extra_parent = (geom.max_extent_from_origin()
+                    - model.link(payload.parent_link).bounding_radius)
+                    .max(0.0);
+                if extra_parent > 0.0 {
+                    disp += rotational_reach_displacement(
+                        model,
+                        payload.parent_link,
+                        extra_parent,
+                        q0,
+                        q1,
+                    );
                 }
+            }
+            if tool_reach > 0.0 {
+                disp += rotational_reach_displacement(
+                    model,
+                    payload.parent_link,
+                    tool_reach,
+                    q0,
+                    q1,
+                );
             }
             if disp > max_disp {
                 max_disp = disp;
@@ -2967,5 +2988,150 @@ impl CollisionChecker for CollisionEnvironment {
             );
         }
         Ok(true)
+    }
+}
+
+fn rotational_reach_displacement(
+    model: &MultiRobotModel,
+    link: LinkId,
+    reach: f64,
+    q0: &[f64],
+    q1: &[f64],
+) -> f64 {
+    let mut disp = 0.0_f64;
+    for q_idx in 0..model.dof() {
+        if model.is_dof_ancestor_of_link(link, q_idx) {
+            let joint = model.joint(model.actuated_joint(q_idx));
+            let off = model.q_local_offset(q_idx);
+            match joint.joint_type {
+                JointType::Revolute { .. } | JointType::Continuous { .. } => {
+                    disp += reach * model.dof_distance(q_idx, q0[q_idx], q1[q_idx]);
+                }
+                JointType::Planar { .. } if off == 2 => {
+                    disp += reach * model.dof_distance(q_idx, q0[q_idx], q1[q_idx]);
+                }
+                JointType::Floating if off >= 3 => {
+                    disp += 2.0 * reach * model.dof_distance(q_idx, q0[q_idx], q1[q_idx]);
+                }
+                _ => {}
+            }
+        }
+    }
+    disp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::robot::{JointLimit, KinodynamicLimits, RobotId};
+    use nalgebra::UnitVector3;
+
+    #[test]
+    fn continuous_segment_check_catches_long_link_and_floating_payload_rotation() {
+        let mut model = MultiRobotModel::new();
+        let lim = KinodynamicLimits::from_position(JointLimit::new(-3.2, 3.2));
+        let (link_id, _jid, _fid) = model
+            .add_link_and_joint(
+                RobotId(0),
+                "boom",
+                "j0",
+                None,
+                Isometry3::identity(),
+                JointType::Revolute {
+                    axis: UnitVector3::new_normalize(Vector3::z()),
+                },
+                Some(lim),
+                0.02, // Small bounding_radius relative to attached capsule geometry
+            )
+            .unwrap();
+
+        let mut env = CollisionEnvironment::new();
+        env.set_acm(AllowedCollisionMatrix::from_model(&model));
+        env.set_link_geometry(
+            link_id,
+            LinkGeometry::from_capsule(Point3::origin(), Point3::new(0.45, 0.0, 0.0), 0.02),
+        );
+        // Thin vertical post right across the midpoint arc at x=0.40, y=0.0
+        env.add_obstacle(SharedShape::cuboid(0.015, 0.015, 0.25), Isometry3::translation(0.40, 0.0, 0.0));
+
+        let mut ws = env.create_workspace(&model);
+        let q0 = [-1.5_f64];
+        let q1 = [1.5_f64];
+        assert!(env
+            .is_state_collision_free(&model, &q0, GeometryTier::Convex, &mut ws)
+            .unwrap());
+        assert!(env
+            .is_state_collision_free(&model, &q1, GeometryTier::Convex, &mut ws)
+            .unwrap());
+
+        // With 1.0 m workspace step > 0.02 * 3.0 = 0.06 m (old bound) vs 0.45 * 3.0 = 1.35 m (fixed bound),
+        // the fixed Lipschitz bound subdivides at least once and catches the midpoint obstacle.
+        let seg_free = env
+            .is_segment_collision_free(&model, &q0, &q1, 0.8, GeometryTier::Convex, &mut ws)
+            .unwrap();
+        assert!(
+            !seg_free,
+            "is_segment_collision_free must subdivide and detect thin obstacle along long link sweep"
+        );
+    }
+
+    #[test]
+    fn floating_joint_payload_rotation_uses_2x_quaternion_factor() {
+        let mut model = MultiRobotModel::new();
+        let lim = KinodynamicLimits::from_position(JointLimit::new(-5.0, 5.0));
+        let (base_id, _jid, _fid) = model
+            .add_link_and_joint(
+                RobotId(0),
+                "free_body",
+                "j_float",
+                None,
+                Isometry3::identity(),
+                JointType::Floating,
+                Some(lim),
+                0.01,
+            )
+            .unwrap();
+
+        let mut env = CollisionEnvironment::new();
+        env.set_acm(AllowedCollisionMatrix::from_model(&model));
+        env.set_link_geometry(
+            base_id,
+            LinkGeometry::from_shape(Isometry3::identity(), SharedShape::ball(0.01)),
+        );
+        env.attach_payload(AttachedPayload::from_shape(
+            "rod",
+            base_id,
+            Isometry3::translation(0.40, 0.0, 0.0),
+            SharedShape::ball(0.03),
+        ));
+        // Obstacle along the yaw sweep at (0.0, 0.40, 0.0) between yaw=-pi/2 (quat z=-0.707, w=0.707)
+        // and yaw=+pi/2 (quat z=+0.707, w=0.707) -> midpoint passes through (0.40, 0.0, 0.0)?
+        //Wait: yaw=-pi/2 points +X toward -Y; midpoint quat=(0,0,0,1) points +X toward +X!
+        env.add_obstacle(
+            SharedShape::cuboid(0.02, 0.02, 0.2),
+            Isometry3::translation(0.40, 0.0, 0.0),
+        );
+
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let q0 = [0.0, 0.0, 0.0, 0.0, 0.0, -s, s];
+        let q1 = [0.0, 0.0, 0.0, 0.0, 0.0, s, s];
+        let mut ws = env.create_workspace(&model);
+        assert!(env
+            .is_state_collision_free(&model, &q0, GeometryTier::Convex, &mut ws)
+            .unwrap());
+        assert!(env
+            .is_state_collision_free(&model, &q1, GeometryTier::Convex, &mut ws)
+            .unwrap());
+
+        // Midpoint q_mid has |q1[5]-q0[5]| = sqrt(2) = 1.414; reach ~ 0.43 m.
+        // Without 2x factor, rotational disp ~ 0.61 m (< step=0.9 m -> 1 segment -> miss).
+        // With 2x factor, rotational disp ~ 1.21 m (> step=0.9 m -> 2 segments -> catches obstacle).
+        let seg_free = env
+            .is_segment_collision_free(&model, &q0, &q1, 0.9, GeometryTier::Convex, &mut ws)
+            .unwrap();
+        assert!(
+            !seg_free,
+            "Floating joint payload rotation sweep must account for 2x quaternion angle factor"
+        );
     }
 }

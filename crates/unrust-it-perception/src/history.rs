@@ -21,34 +21,52 @@ struct HistorySlot {
 /// temporal interpolation and LiDAR/Radar ego-motion compensation.
 #[derive(Debug, Clone)]
 pub struct JointStateHistory {
-    dof: usize,
+    nq: usize,
+    nv: usize,
     slots: Vec<HistorySlot>,
     head: usize,
     len: usize,
 }
 
 impl JointStateHistory {
-    /// Pre-allocates all 256 slots for a `dof`-DOF system.
+    /// Pre-allocates all 256 slots for a `dof`-DOF system (`nq == nv == dof`).
     pub fn new(dof: usize) -> Self {
+        Self::new_nq_nv(dof, dof)
+    }
+
+    /// Pre-allocates all 256 slots sized for explicit `(nq, nv)` dimensions.
+    pub fn new_nq_nv(nq: usize, nv: usize) -> Self {
         let slots = (0..JOINT_HISTORY_CAPACITY)
             .map(|_| HistorySlot {
                 timestamp_s: 0.0,
-                q: vec![0.0; dof],
-                dq: vec![0.0; dof],
+                q: vec![0.0; nq],
+                dq: vec![0.0; nv],
             })
             .collect();
         Self {
-            dof,
+            nq,
+            nv,
             slots,
             head: 0,
             len: 0,
         }
     }
 
-    /// Number of DOFs stored per entry.
+    /// Pre-allocates all 256 slots matching `model.nq()` and `model.nv()`.
+    pub fn new_for_model(model: &MultiRobotModel) -> Self {
+        Self::new_nq_nv(model.nq(), model.nv())
+    }
+
+    /// Number of position coordinates (`nq`) stored per entry.
     #[inline]
     pub fn dof(&self) -> usize {
-        self.dof
+        self.nq
+    }
+
+    /// Number of tangent velocity DOFs (`nv`) stored per entry.
+    #[inline]
+    pub fn nv(&self) -> usize {
+        self.nv
     }
 
     /// Number of valid entries currently buffered (`0..=256`).
@@ -65,10 +83,10 @@ impl JointStateHistory {
 
     /// Pushes a new `(timestamp_s, q, dq)` sample in strictly zero heap allocations.
     pub fn push(&mut self, timestamp_s: f64, q: &[f64], dq: &[f64]) -> Result<(), PerceptionError> {
-        if q.len() != self.dof || dq.len() != self.dof {
+        if q.len() != self.nq || dq.len() != self.nv {
             return Err(PerceptionError::Robot(RobotError::WrongDof {
-                expected: self.dof,
-                actual: q.len(),
+                expected: if q.len() != self.nq { self.nq } else { self.nv },
+                actual: if q.len() != self.nq { q.len() } else { dq.len() },
             }));
         }
         let slot = &mut self.slots[self.head];
@@ -111,19 +129,41 @@ impl JointStateHistory {
         out_q: &mut [f64],
         out_dq: &mut [f64],
     ) -> bool {
-        if self.len == 0 || out_q.len() < self.dof || out_dq.len() < self.dof {
+        self.interpolate_with_opt_model(None, timestamp_s, out_q, out_dq)
+    }
+
+    /// Zero-allocation geodesic interpolation of `(q, dq)` on `model` (preserving $SO(2)$ wrapping
+    /// and $SO(3)$ SLERP for continuous, planar, and floating joints) in $O(\log N)$ time.
+    pub fn interpolate_on_model_into(
+        &self,
+        model: &MultiRobotModel,
+        timestamp_s: f64,
+        out_q: &mut [f64],
+        out_dq: &mut [f64],
+    ) -> bool {
+        self.interpolate_with_opt_model(Some(model), timestamp_s, out_q, out_dq)
+    }
+
+    fn interpolate_with_opt_model(
+        &self,
+        model: Option<&MultiRobotModel>,
+        timestamp_s: f64,
+        out_q: &mut [f64],
+        out_dq: &mut [f64],
+    ) -> bool {
+        if self.len == 0 || out_q.len() < self.nq || out_dq.len() < self.nv {
             return false;
         }
         let first = &self.slots[self.physical_index(0)];
         if self.len == 1 || timestamp_s <= first.timestamp_s {
-            out_q[..self.dof].copy_from_slice(&first.q);
-            out_dq[..self.dof].copy_from_slice(&first.dq);
+            out_q[..self.nq].copy_from_slice(&first.q);
+            out_dq[..self.nv].copy_from_slice(&first.dq);
             return true;
         }
         let last = &self.slots[self.physical_index(self.len - 1)];
         if timestamp_s >= last.timestamp_s {
-            out_q[..self.dof].copy_from_slice(&last.q);
-            out_dq[..self.dof].copy_from_slice(&last.dq);
+            out_q[..self.nq].copy_from_slice(&last.q);
+            out_dq[..self.nv].copy_from_slice(&last.dq);
             return true;
         }
 
@@ -150,8 +190,14 @@ impl JointStateHistory {
         };
         let inv = 1.0 - alpha;
 
-        for k in 0..self.dof {
-            out_q[k] = inv * s0.q[k] + alpha * s1.q[k];
+        if let Some(m) = model {
+            m.interpolate(&s0.q, &s1.q, alpha, &mut out_q[..self.nq]);
+        } else {
+            for k in 0..self.nq {
+                out_q[k] = inv * s0.q[k] + alpha * s1.q[k];
+            }
+        }
+        for k in 0..self.nv {
             out_dq[k] = inv * s0.dq[k] + alpha * s1.dq[k];
         }
         true
@@ -167,6 +213,8 @@ pub struct EgoMotionScratch {
     pub q_tmp: Vec<f64>,
     /// Temporary interpolated joint velocity vector.
     pub dq_tmp: Vec<f64>,
+    /// Cached neutral configuration evaluated when `JointStateHistory` is empty.
+    pub neutral_q: Vec<f64>,
     /// Reusable `6 × dof` Jacobian scratchpad for Eye-in-Hand sensor velocity.
     pub jac_buf: DMatrix<f64>,
 }
@@ -174,12 +222,17 @@ pub struct EgoMotionScratch {
 impl EgoMotionScratch {
     /// Allocates scratch buffers sized for `model`.
     pub fn new(model: &MultiRobotModel) -> Self {
-        let dof = model.dof();
+        let nq = model.nq();
+        let nv = model.nv();
+        let neutral_q = model.neutral_configuration().0;
+        let mut tf_buf = model.create_transform_buffer();
+        let _ = model.forward_kinematics(&neutral_q, &mut tf_buf);
         Self {
-            tf_buf: model.create_transform_buffer(),
-            q_tmp: vec![0.0; dof],
-            dq_tmp: vec![0.0; dof],
-            jac_buf: DMatrix::zeros(6, dof),
+            tf_buf,
+            q_tmp: vec![0.0; nq],
+            dq_tmp: vec![0.0; nv],
+            neutral_q,
+            jac_buf: DMatrix::zeros(6, nv),
         }
     }
 }
@@ -217,8 +270,10 @@ pub fn deskew_lidar_scan_into(
 
     // Eye-to-Hand (or static sweep without per-point offsets): single FK evaluation for entire scan.
     if !sensor.is_eye_in_hand || scan.point_time_offsets_s.is_empty() {
-        if history.interpolate_into(base_t, &mut scratch.q_tmp, &mut scratch.dq_tmp) {
+        if history.interpolate_on_model_into(model, base_t, &mut scratch.q_tmp, &mut scratch.dq_tmp) {
             model.forward_kinematics(&scratch.q_tmp, &mut scratch.tf_buf)?;
+        } else {
+            model.forward_kinematics(&scratch.neutral_q, &mut scratch.tf_buf)?;
         }
         let pose = sensor.world_pose(&scratch.tf_buf);
         for i in 0..n {
@@ -253,8 +308,11 @@ pub fn deskew_lidar_scan_into(
         }
         let t_pt = base_t + (scan.point_time_offsets_s[i] as f64);
         if (t_pt - last_eval_t).abs() > 1e-6 || !last_eval_t.is_finite() {
-            if history.interpolate_into(t_pt, &mut scratch.q_tmp, &mut scratch.dq_tmp) {
+            if history.interpolate_on_model_into(model, t_pt, &mut scratch.q_tmp, &mut scratch.dq_tmp) {
                 model.forward_kinematics(&scratch.q_tmp, &mut scratch.tf_buf)?;
+                pose = sensor.world_pose(&scratch.tf_buf);
+            } else if !last_eval_t.is_finite() {
+                model.forward_kinematics(&scratch.neutral_q, &mut scratch.tf_buf)?;
                 pose = sensor.world_pose(&scratch.tf_buf);
             }
             last_eval_t = t_pt;
@@ -293,9 +351,12 @@ pub fn compensate_radar_frame_into(
     }
 
     let t_eval = frame_timestamp_s + sensor.dt_offset_s;
-    let has_state = history.interpolate_into(t_eval, &mut scratch.q_tmp, &mut scratch.dq_tmp);
+    let has_state =
+        history.interpolate_on_model_into(model, t_eval, &mut scratch.q_tmp, &mut scratch.dq_tmp);
     if has_state {
         model.forward_kinematics(&scratch.q_tmp, &mut scratch.tf_buf)?;
+    } else {
+        model.forward_kinematics(&scratch.neutral_q, &mut scratch.tf_buf)?;
     }
     let pose = sensor.world_pose(&scratch.tf_buf);
     let sensor_origin = pose.translation.vector;
@@ -334,4 +395,79 @@ pub fn compensate_radar_frame_into(
     }
 
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibration::{
+        CalibrationBundle, SensorCalibration, SensorMount, SensorPoseSpec,
+    };
+    use crate::intrinsics::{LidarIntrinsics, SensorIntrinsics};
+    use nalgebra::{Isometry3, UnitVector3};
+    use unrust_it::{JointLimit, RobotId};
+
+    #[test]
+    fn empty_joint_history_uses_calibrated_eye_to_hand_extrinsics() {
+        let mut model = MultiRobotModel::new();
+        let lim = JointLimit::new(-3.0, 3.0);
+        model
+            .add_serial_arm(
+                RobotId(0),
+                "arm",
+                Isometry3::identity(),
+                &[(UnitVector3::new_normalize(Vector3::z()), Vector3::new(0.0, 0.0, 0.2), lim, 0.04)],
+                Isometry3::identity(),
+            )
+            .unwrap();
+
+        let mut bundle = CalibrationBundle::new("rig");
+        bundle.sensors.push(SensorCalibration {
+            id: "overhead".into(),
+            label: "Overhead".into(),
+            frame_name: "overhead_frame".into(),
+            dt_offset_s: 0.0,
+            mount: SensorMount::EyeToHand { parent_frame: None },
+            extrinsics: SensorPoseSpec::from_xyz_rpy([1.2, -0.5, 2.5], [0.0, 0.0, 0.0]),
+            intrinsics: SensorIntrinsics::Lidar(LidarIntrinsics {
+                azimuth_min_rad: -0.5,
+                azimuth_max_rad: 0.5,
+                azimuth_steps: 3,
+                min_range_m: 0.1,
+                max_range_m: 10.0,
+                range_noise_std_m: 0.01,
+                beam_elevations_rad: vec![0.0],
+            }),
+        });
+        let rig = bundle.mount_into_model(&mut model).unwrap();
+        let sensor = rig.sensor("overhead").unwrap();
+
+        let empty_hist = JointStateHistory::new(model.dof());
+        let mut scratch = EgoMotionScratch::new(&model);
+        let scan = LidarScan {
+            points_xyz: &[[0.5, 0.25, -0.5]],
+            point_time_offsets_s: &[],
+        };
+        let mut ox = [0.0_f32; 1];
+        let mut oy = [0.0_f32; 1];
+        let mut oz = [0.0_f32; 1];
+        let mut ov = [0_u8; 1];
+        deskew_lidar_scan_into(
+            &model,
+            sensor,
+            &empty_hist,
+            1.0,
+            &scan,
+            &mut scratch,
+            &mut ox,
+            &mut oy,
+            &mut oz,
+            &mut ov,
+        )
+        .unwrap();
+        assert_eq!(ov[0], 1);
+        assert!((ox[0] - 1.7).abs() < 1e-4, "expected 1.7, got {}", ox[0]);
+        assert!((oy[0] - (-0.25)).abs() < 1e-4, "expected -0.25, got {}", oy[0]);
+        assert!((oz[0] - 2.0).abs() < 1e-4, "expected 2.0, got {}", oz[0]);
+    }
 }

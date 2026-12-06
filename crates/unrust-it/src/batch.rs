@@ -21,6 +21,17 @@ use parry3d::shape::{SharedShape, TypedShape};
 use rayon::prelude::*;
 use wide::f32x8;
 
+/// Maximum link count supported by static `rollout.wgsl` stack arrays.
+pub const MAX_WGSL_LINKS: usize = 128;
+
+static NEXT_BATCH_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_batch_generation() -> u64 {
+    NEXT_BATCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Joint kind tag encoded as a `u32` for GPU shader / kernel compatibility.
 pub const JOINT_KIND_FIXED: u32 = 0;
 /// Revolute or continuous rotational joint (`u32` tag).
@@ -139,6 +150,8 @@ pub struct RolloutUniformsF32 {
 /// and 8-wide SIMD (`f32x8`) execution on CPU.
 #[derive(Debug, Clone)]
 pub struct FlatRobotModelF32 {
+    /// Monotonic generation ID assigned on compilation for GPU cache invalidation.
+    pub generation: u64,
     /// Number of actuated degrees of freedom $D$.
     pub dof: usize,
     /// Number of links $L$.
@@ -375,6 +388,7 @@ impl FlatRobotModelF32 {
         }
 
         Self {
+            generation: next_batch_generation(),
             dof,
             num_links,
             joints,
@@ -402,6 +416,8 @@ impl FlatRobotModelF32 {
 /// 3D Euclidean Signed Distance Field (`f32`) for branchless $O(1)$ GPU/SIMD trilinear distance & gradient queries.
 #[derive(Debug, Clone)]
 pub struct EsdfGridF32 {
+    /// Monotonic generation ID incremented whenever grid contents change.
+    pub generation: u64,
     /// World-space minimum corner `[ox, oy, oz]` in meters.
     pub origin: [f32; 3],
     /// Voxel size in meters.
@@ -420,6 +436,7 @@ impl EsdfGridF32 {
         assert!(voxel_size > 0.0, "voxel_size must be positive");
         let total = dims[0] * dims[1] * dims[2];
         Self {
+            generation: next_batch_generation(),
             origin,
             voxel_size,
             inv_voxel_size: 1.0 / voxel_size,
@@ -428,9 +445,16 @@ impl EsdfGridF32 {
         }
     }
 
+    /// Marks this ESDF grid as updated so resident GPU caches refresh on next evaluation.
+    #[inline]
+    pub fn bump_generation(&mut self) {
+        self.generation = next_batch_generation();
+    }
+
     /// Resets every voxel in the ESDF grid to `default_distance`.
     pub fn clear(&mut self, default_distance: f32) {
         self.distances.fill(default_distance);
+        self.bump_generation();
     }
 
     /// Carves an arbitrary `parry3d` `SharedShape` posed at `pose` into the ESDF grid
@@ -484,6 +508,7 @@ impl EsdfGridF32 {
                     }
                 }
             });
+        self.bump_generation();
     }
 
     /// Carves all active obstacles currently registered in `env` into this ESDF grid.
@@ -542,6 +567,7 @@ impl EsdfGridF32 {
                 self.distances[(row_off + x0)..=(row_off + x1)].fill(default_distance);
             }
         }
+        self.bump_generation();
     }
 
     /// Carves `shape` posed at `pose` only inside the inclusive voxel index box `[min_idx, max_idx]`.
@@ -594,6 +620,7 @@ impl EsdfGridF32 {
                         }
                     }
                 }
+                self.bump_generation();
                 return;
             }
             TypedShape::Compound(compound) => {
@@ -642,6 +669,7 @@ impl EsdfGridF32 {
                 .enumerate()
                 .for_each(carve_slice);
         }
+        self.bump_generation();
     }
 
     /// Carves `shape` posed at `pose` only within its world AABB expanded by `truncation + voxel_size`.
@@ -693,9 +721,8 @@ impl EsdfGridF32 {
                 }
             }
         }
+        self.bump_generation();
     }
-
-    /// Carves an axis-aligned box obstacle `(min_corner, max_corner)` into the ESDF grid.
     pub fn add_aabb_obstacle(&mut self, min_corner: [f32; 3], max_corner: [f32; 3]) {
         let half = [
             0.5 * (max_corner[0] - min_corner[0]),
@@ -735,6 +762,7 @@ impl EsdfGridF32 {
                 }
             }
         }
+        self.bump_generation();
     }
 
     /// $O(1)$ branchless trilinear interpolation of signed distance and unit gradient `[gx, gy, gz]`
@@ -1444,6 +1472,15 @@ impl BatchRolloutBackend for WgpuBatchBackend {
         if batch_size == 0 {
             return;
         }
+        if model.num_links > MAX_WGSL_LINKS {
+            CpuSimdBatchBackend.forward_kinematics_batch_f32(
+                model,
+                q_batch,
+                out_world_spheres,
+                out_ee_poses,
+            );
+            return;
+        }
 
         let uniforms = RolloutUniformsF32 {
             batch_size: batch_size as u32,
@@ -1587,6 +1624,16 @@ impl BatchRolloutBackend for WgpuBatchBackend {
         let dof = model.dof.max(1);
         let batch_size = q_batch.len() / dof;
         if batch_size == 0 {
+            return;
+        }
+        if model.num_links > MAX_WGSL_LINKS {
+            CpuSimdBatchBackend.collision_cost_batch_f32(
+                model,
+                esdf,
+                q_batch,
+                activation_distance,
+                out_costs,
+            );
             return;
         }
 
@@ -2131,6 +2178,29 @@ impl GpuRobotContext {
         self.esdf = Some(esdf);
     }
 
+    /// Updates the resident ESDF voxel grid from a borrowed [`EsdfGridF32`] in place when dimensions match.
+    pub fn update_esdf_from_ref(&mut self, backend: &WgpuBatchBackend, esdf: &EsdfGridF32) {
+        let same_size = self
+            .esdf
+            .as_ref()
+            .is_some_and(|old| old.distances.len() == esdf.distances.len());
+        if same_size && !esdf.distances.is_empty() {
+            backend
+                .queue
+                .write_buffer(&self.esdf_buf, 0, bytemuck::cast_slice(&esdf.distances));
+            if let Some(cur) = self.esdf.as_mut() {
+                cur.origin = esdf.origin;
+                cur.voxel_size = esdf.voxel_size;
+                cur.inv_voxel_size = esdf.inv_voxel_size;
+                cur.dims = esdf.dims;
+                cur.generation = esdf.generation;
+                cur.distances.copy_from_slice(&esdf.distances);
+            }
+        } else {
+            self.update_esdf(backend, esdf.clone());
+        }
+    }
+
     fn read_via_staging(
         &self,
         backend: &WgpuBatchBackend,
@@ -2176,8 +2246,23 @@ impl GpuRobotContext {
         out_ee_poses: &mut [[f32; 7]],
     ) {
         let dof = self.model.dof.max(1);
+        assert_eq!(
+            q_batch.len() % dof,
+            0,
+            "q_batch length ({}) must be a multiple of dof ({dof})",
+            q_batch.len()
+        );
         let batch_size = q_batch.len() / dof;
         if batch_size == 0 {
+            return;
+        }
+        if self.model.num_links > MAX_WGSL_LINKS {
+            CpuSimdBatchBackend.forward_kinematics_batch_f32(
+                &self.model,
+                q_batch,
+                out_world_spheres,
+                out_ee_poses,
+            );
             return;
         }
         assert!(
@@ -2260,8 +2345,24 @@ impl GpuRobotContext {
         out_costs: &mut [f32],
     ) {
         let dof = self.model.dof.max(1);
+        assert_eq!(
+            q_batch.len() % dof,
+            0,
+            "q_batch length ({}) must be a multiple of dof ({dof})",
+            q_batch.len()
+        );
         let batch_size = q_batch.len() / dof;
         if batch_size == 0 {
+            return;
+        }
+        if self.model.num_links > MAX_WGSL_LINKS {
+            CpuSimdBatchBackend.collision_cost_batch_f32(
+                &self.model,
+                self.esdf.as_ref(),
+                q_batch,
+                activation_distance,
+                out_costs,
+            );
             return;
         }
         assert!(
@@ -2405,11 +2506,7 @@ impl ResidentGpuBatchBackend {
 
     fn is_compatible(ctx: &GpuRobotContext, model: &FlatRobotModelF32) -> bool {
         let m = ctx.model();
-        m.dof == model.dof
-            && m.num_links == model.num_links
-            && m.spheres.len() == model.spheres.len()
-            && m.end_effectors.len() == model.end_effectors.len()
-            && m.active_self_pairs.len() == model.active_self_pairs.len()
+        m.generation == model.generation && m.dof == model.dof && m.num_links == model.num_links
     }
 }
 
@@ -2457,11 +2554,8 @@ impl BatchRolloutBackend for ResidentGpuBatchBackend {
         activation_distance: f32,
         out_costs: &mut [f32],
     ) {
-        let ctx = self.context.lock().expect("resident GPU context mutex");
-        if !Self::is_compatible(&ctx, model)
-            || model.dof == 0
-            || esdf.is_some() != ctx.esdf().is_some()
-        {
+        let mut ctx = self.context.lock().expect("resident GPU context mutex");
+        if !Self::is_compatible(&ctx, model) || model.dof == 0 {
             drop(ctx);
             self.backend.collision_cost_batch_f32(
                 model,
@@ -2471,6 +2565,32 @@ impl BatchRolloutBackend for ResidentGpuBatchBackend {
                 out_costs,
             );
             return;
+        }
+        match esdf {
+            Some(grid) => {
+                let stale = ctx.esdf().is_none_or(|cur| {
+                    cur.generation != grid.generation
+                        || cur.dims != grid.dims
+                        || cur.origin != grid.origin
+                        || cur.voxel_size != grid.voxel_size
+                });
+                if stale {
+                    ctx.update_esdf_from_ref(&self.backend, grid);
+                }
+            }
+            None => {
+                if ctx.esdf().is_some() {
+                    drop(ctx);
+                    self.backend.collision_cost_batch_f32(
+                        model,
+                        None,
+                        q_batch,
+                        activation_distance,
+                        out_costs,
+                    );
+                    return;
+                }
+            }
         }
         let chunk_b = ctx.max_batch_size().max(1);
         let n_batches = q_batch.len() / model.dof;
@@ -2597,11 +2717,57 @@ impl BatchIkSolver {
                         let golden = 0.5 * (1.0 + 5.0_f64.sqrt());
                         let phi = golden * ((d + 1) as f64 * 0.754_877_666_246_692_7);
                         let u = ((s as f64) * phi).fract();
-                        let lo = limits[d].position.min.max(-std::f64::consts::PI);
-                        let hi = limits[d].position.max.min(std::f64::consts::PI);
+                        let joint = model.joint(model.actuated_joint(d));
+                        let off = model.q_local_offset(d);
+                        let min_l = limits[d].position.min;
+                        let max_l = limits[d].position.max;
+                        let (lo, hi) = if matches!(joint.joint_type, JointType::Floating) && off >= 3 {
+                            (-1.0, 1.0)
+                        } else if matches!(joint.joint_type, JointType::Continuous { .. })
+                            || (matches!(joint.joint_type, JointType::Planar { .. }) && off == 2)
+                        {
+                            if min_l.is_finite() && max_l.is_finite() && min_l <= max_l {
+                                if min_l <= std::f64::consts::PI && max_l >= -std::f64::consts::PI {
+                                    (
+                                        min_l.max(-std::f64::consts::PI),
+                                        max_l.min(std::f64::consts::PI),
+                                    )
+                                } else {
+                                    (min_l, max_l)
+                                }
+                            } else {
+                                (-std::f64::consts::PI, std::f64::consts::PI)
+                            }
+                        } else if min_l.is_finite() && max_l.is_finite() && min_l <= max_l {
+                            (min_l, max_l)
+                        } else {
+                            (-std::f64::consts::PI, std::f64::consts::PI)
+                        };
                         let sample = lo + u * (hi - lo);
                         let alpha = ((s as f64) / (num_seeds as f64)).clamp(0.25, 1.0);
                         q[d] = ((1.0 - alpha) * q_seed[d] + alpha * sample).clamp(lo, hi);
+                    }
+                    for joint in model.joints() {
+                        if matches!(joint.joint_type, JointType::Floating) {
+                            if let Some(q0) = joint.q_index {
+                                let n2 = q[q0 + 3] * q[q0 + 3]
+                                    + q[q0 + 4] * q[q0 + 4]
+                                    + q[q0 + 5] * q[q0 + 5]
+                                    + q[q0 + 6] * q[q0 + 6];
+                                if n2 > 1e-12 && n2.is_finite() {
+                                    let inv = 1.0 / n2.sqrt();
+                                    q[q0 + 3] *= inv;
+                                    q[q0 + 4] *= inv;
+                                    q[q0 + 5] *= inv;
+                                    q[q0 + 6] *= inv;
+                                } else {
+                                    q[q0 + 3] = 0.0;
+                                    q[q0 + 4] = 0.0;
+                                    q[q0 + 5] = 0.0;
+                                    q[q0 + 6] = 1.0;
+                                }
+                            }
+                        }
                     }
                     q
                 }
@@ -2828,16 +2994,16 @@ impl BatchMppiOptimizer {
         let b_count = self.config.num_rollouts.max(2);
         let limits = model.dof_limits();
 
-        // Initialize nominal trajectory via straight-line interpolation in C-space
+        // Initialize nominal trajectory via geodesic interpolation in C-space
         let mut nominal = vec![0.0_f64; h * dof];
         for t in 0..h {
             let alpha = (t as f64) / ((h - 1) as f64);
+            let row = t * dof;
+            model.interpolate(start, goal, alpha, &mut nominal[row..row + dof]);
             for d in 0..dof {
-                nominal[t * dof + d] = if is_active(d) {
-                    (1.0 - alpha) * start[d] + alpha * goal[d]
-                } else {
-                    start[d]
-                };
+                if !is_active(d) {
+                    nominal[row + d] = start[d];
+                }
             }
         }
 
@@ -2902,6 +3068,10 @@ impl BatchMppiOptimizer {
                             (nominal[t * dof + d] + delta).clamp(lo, hi);
                     }
                 }
+                for t in 1..(h - 1) {
+                    let row = base_idx + t * dof;
+                    model.normalize_configuration(&mut rollout_q[row..row + dof]);
+                }
             }
 
             for (dst, &src) in rollout_q_f32.iter_mut().zip(rollout_q.iter()) {
@@ -2933,7 +3103,11 @@ impl BatchMppiOptimizer {
                     let row_t = q_offset + t * dof;
                     let row_next = row_t + dof;
                     for d in 0..dof {
-                        let dq = rollout_q[row_next + d] - rollout_q[row_t + d];
+                        let dq = model.dof_signed_diff(
+                            d,
+                            rollout_q[row_t + d],
+                            rollout_q[row_next + d],
+                        );
                         vel_sum += dq * dq;
                     }
                 }
@@ -2944,8 +3118,17 @@ impl BatchMppiOptimizer {
                     let row_t = q_offset + t * dof;
                     let row_next = q_offset + (t + 1) * dof;
                     for d in 0..dof {
-                        let ddq =
-                            rollout_q[row_next + d] - 2.0 * rollout_q[row_t + d] + rollout_q[row_prev + d];
+                        let d_next = model.dof_signed_diff(
+                            d,
+                            rollout_q[row_t + d],
+                            rollout_q[row_next + d],
+                        );
+                        let d_prev = model.dof_signed_diff(
+                            d,
+                            rollout_q[row_prev + d],
+                            rollout_q[row_t + d],
+                        );
+                        let ddq = d_next - d_prev;
                         acc_sum += ddq * ddq;
                     }
                 }
@@ -2974,7 +3157,7 @@ impl BatchMppiOptimizer {
                 }
             }
 
-            // Update nominal interior waypoints (keeping inactive DOFs exact `start[d]`)
+            // Update nominal interior waypoints using geodesic increments (keeping inactive DOFs exact `start[d]`)
             let step = self.config.step_size.clamp(0.05, 1.0);
             for t in 1..(h - 1) {
                 for d in 0..dof {
@@ -2982,15 +3165,18 @@ impl BatchMppiOptimizer {
                         nominal[t * dof + d] = start[d];
                         continue;
                     }
-                    let mut weighted_q = 0.0_f64;
+                    let nom_d = nominal[t * dof + d];
+                    let mut weighted_delta = 0.0_f64;
                     for (b, &w) in weights.iter().enumerate() {
-                        weighted_q += w * rollout_q[(b * h + t) * dof + d];
+                        weighted_delta +=
+                            w * model.dof_signed_diff(d, nom_d, rollout_q[(b * h + t) * dof + d]);
                     }
                     let lo = limits[d].position.min;
                     let hi = limits[d].position.max;
-                    nominal[t * dof + d] =
-                        ((1.0 - step) * nominal[t * dof + d] + step * weighted_q).clamp(lo, hi);
+                    nominal[t * dof + d] = (nom_d + step * weighted_delta).clamp(lo, hi);
                 }
+                let row = t * dof;
+                model.normalize_configuration(&mut nominal[row..row + dof]);
             }
         }
 
@@ -3017,6 +3203,159 @@ impl BatchMppiOptimizer {
             rollout_weights: weights,
             iteration_min_costs,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collision::{AllowedCollisionMatrix, LinkGeometry};
+    use crate::robot::{JointLimit, KinodynamicLimits, RobotId, TaskPose};
+
+    #[test]
+    fn batch_ik_solver_handles_prismatic_limits_beyond_pi() {
+        let mut model = MultiRobotModel::new();
+        let lim = KinodynamicLimits::from_position(JointLimit::new(4.0, 6.0));
+        let (_lid, _jid, ee) = model
+            .add_link_and_joint(
+                RobotId(0),
+                "gantry_carriage",
+                "j_prism",
+                None,
+                Isometry3::identity(),
+                JointType::Prismatic {
+                    axis: nalgebra::UnitVector3::new_normalize(Vector3::x()),
+                },
+                Some(lim),
+                0.05,
+            )
+            .unwrap();
+        let mut env = CollisionEnvironment::new();
+        env.set_acm(AllowedCollisionMatrix::from_model(&model));
+        let flat = FlatRobotModelF32::compile(&model, &env);
+
+        let solver = BatchIkSolver {
+            num_seeds: 8,
+            ..Default::default()
+        };
+        let sol = solver
+            .solve_collision_free(
+                &CpuSimdBatchBackend,
+                &model,
+                &flat,
+                &env,
+                None,
+                &[4.5],
+                &[TaskPose::new(ee, Isometry3::translation(5.25, 0.0, 0.0))],
+            )
+            .expect("BatchIkSolver must not panic when prismatic limits > PI");
+        assert!((sol.as_slice()[0] - 5.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn flat_model_and_esdf_generations_advance_on_updates() {
+        let mut model = MultiRobotModel::new();
+        let lim = KinodynamicLimits::from_position(JointLimit::new(-1.0, 1.0));
+        let (lid, _, _) = model
+            .add_link_and_joint(
+                RobotId(0),
+                "link0",
+                "j0",
+                None,
+                Isometry3::identity(),
+                JointType::Prismatic {
+                    axis: nalgebra::UnitVector3::new_normalize(Vector3::x()),
+                },
+                Some(lim),
+                0.05,
+            )
+            .unwrap();
+        let mut env = CollisionEnvironment::new();
+        env.set_acm(AllowedCollisionMatrix::from_model(&model));
+        env.set_link_geometry(
+            lid,
+            LinkGeometry::from_shape(Isometry3::identity(), SharedShape::ball(0.05)),
+        );
+        let f1 = FlatRobotModelF32::compile(&model, &env);
+        env.set_link_geometry(
+            lid,
+            LinkGeometry::from_shape(Isometry3::identity(), SharedShape::ball(0.12)),
+        );
+        let f2 = FlatRobotModelF32::compile(&model, &env);
+        assert_ne!(f1.generation, f2.generation);
+
+        let mut esdf = EsdfGridF32::new([-0.5, -0.5, -0.5], 0.1, [10, 10, 10], 1.0);
+        let g0 = esdf.generation;
+        esdf.add_sphere_obstacle([0.0, 0.0, 0.0], 0.2);
+        let g1 = esdf.generation;
+        esdf.clear(1.0);
+        let g2 = esdf.generation;
+        assert!(g1 > g0 && g2 > g1);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn resident_gpu_backend_refreshes_stale_esdf_and_falls_back_on_modified_model() {
+        let Ok(backend) = WgpuBatchBackend::new() else {
+            return;
+        };
+        let mut model = MultiRobotModel::new();
+        let lim = KinodynamicLimits::from_position(JointLimit::new(-1.0, 1.0));
+        let (lid, _, _) = model
+            .add_link_and_joint(
+                RobotId(0),
+                "slider",
+                "j_slide",
+                None,
+                Isometry3::identity(),
+                JointType::Prismatic {
+                    axis: nalgebra::UnitVector3::new_normalize(Vector3::z()),
+                },
+                Some(lim),
+                0.05,
+            )
+            .unwrap();
+        let mut env = CollisionEnvironment::new();
+        env.set_acm(AllowedCollisionMatrix::from_model(&model));
+        env.set_link_geometry(
+            lid,
+            LinkGeometry::from_shape(Isometry3::identity(), SharedShape::ball(0.05)),
+        );
+
+        let flat_orig = FlatRobotModelF32::compile(&model, &env);
+        let mut esdf = EsdfGridF32::new([-0.5, -0.5, -0.5], 0.05, [20, 20, 20], 1.0);
+        let resident = ResidentGpuBatchBackend::new(
+            std::sync::Arc::new(backend),
+            flat_orig.clone(),
+            Some(esdf.clone()),
+            32,
+        );
+
+        let q = [0.0_f32];
+        let mut cost_clear = [0.0_f32];
+        resident.collision_cost_batch_f32(&flat_orig, Some(&esdf), &q, 0.15, &mut cost_clear);
+        assert_eq!(cost_clear[0], 0.0);
+
+        // Mutate ESDF without calling resident.update_esdf manually — must auto-refresh!
+        esdf.add_sphere_obstacle([0.0, 0.0, 0.0], 0.12);
+        let mut cost_hit = [0.0_f32];
+        resident.collision_cost_batch_f32(&flat_orig, Some(&esdf), &q, 0.15, &mut cost_hit);
+        assert!(
+            cost_hit[0] > 0.0,
+            "ResidentGpuBatchBackend must detect updated ESDF generation, got {}",
+            cost_hit[0]
+        );
+
+        // Mutate sphere radius with identical lengths — generation mismatch must avoid stale model cache
+        env.set_link_geometry(
+            lid,
+            LinkGeometry::from_shape(Isometry3::identity(), SharedShape::ball(0.30)),
+        );
+        let flat_bigger = FlatRobotModelF32::compile(&model, &env);
+        assert_eq!(flat_bigger.spheres.len(), flat_orig.spheres.len());
+        let mut cost_bigger = [0.0_f32];
+        resident.collision_cost_batch_f32(&flat_bigger, Some(&esdf), &q, 0.15, &mut cost_bigger);
+        assert!(cost_bigger[0] > cost_hit[0]);
     }
 }
 

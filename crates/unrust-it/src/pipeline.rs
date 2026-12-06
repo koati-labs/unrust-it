@@ -459,8 +459,10 @@ pub struct LookaheadTrajectoryMonitor {
     pub min_clearance_margin: f64,
     /// Geometry tier used for horizon collision checks.
     pub geometry_tier: GeometryTier,
-    /// Distance threshold below which an arrived robot configuration counts as [`HorizonStatus::GoalReached`].
+    /// Position distance threshold below which an arrived robot configuration counts as [`HorizonStatus::GoalReached`] (meters or C-space distance).
     pub goal_tolerance: f64,
+    /// Orientation error threshold below which task-space targets count as [`HorizonStatus::GoalReached`] (radians).
+    pub goal_orientation_tolerance: f64,
     ws: Option<CollisionWorkspace>,
     tf_buf: Option<TransformBuffer>,
     witnesses: Vec<crate::collision::SignedDistanceWitness>,
@@ -478,6 +480,7 @@ impl Default for LookaheadTrajectoryMonitor {
             min_clearance_margin: 0.002,
             geometry_tier: GeometryTier::Convex,
             goal_tolerance: 0.03,
+            goal_orientation_tolerance: 0.05,
             ws: None,
             tf_buf: None,
             witnesses: Vec::with_capacity(64),
@@ -553,7 +556,8 @@ impl LookaheadTrajectoryMonitor {
         for (frame, target_pose) in targets {
             let actual = tf_buf.frame_pose(frame);
             let dp = (target_pose.translation.vector - actual.translation.vector).norm();
-            if dp > self.goal_tolerance {
+            let dr = actual.rotation.angle_to(&target_pose.rotation);
+            if dp > self.goal_tolerance || dr > self.goal_orientation_tolerance {
                 return false;
             }
         }
@@ -623,6 +627,7 @@ impl TrajectoryMonitor for LookaheadTrajectoryMonitor {
                 &mut self.dq_sample,
                 &mut self.ddq_sample,
             );
+            scene.model().normalize_configuration(&mut self.q_sample);
 
             let collision_free = scene.env().is_state_collision_free(
                 scene.model(),
@@ -916,7 +921,7 @@ impl TimeParameterizerStage for ToppraParameterizerStage {
             ));
         }
 
-        let Some(spline) = CubicSplinePath::from_waypoints(waypoints) else {
+        let Some(spline) = CubicSplinePath::from_waypoints_on_model(model, waypoints) else {
             return Ok(ActiveTrajectory::hold(
                 plan_id,
                 scene_revision,
@@ -1083,14 +1088,19 @@ pub struct RingCommandSink {
 }
 
 impl RingCommandSink {
-    /// Allocates a fixed ring buffer capable of storing `capacity` recent `dof`-DOF commands.
+    /// Allocates a fixed ring buffer capable of storing `capacity` recent `dof`-DOF commands (`nq == nv == dof`).
     pub fn with_capacity(capacity: usize, dof: usize) -> Self {
+        Self::with_capacity_nq_nv(capacity, dof, dof)
+    }
+
+    /// Allocates a fixed ring buffer sized explicitly for `(nq, nv)` models (supporting non-holonomic / floating joints).
+    pub fn with_capacity_nq_nv(capacity: usize, nq: usize, nv: usize) -> Self {
         let cap = capacity.max(1);
         let slots = (0..cap)
             .map(|_| RecordedCommand {
                 time_s: 0.0,
-                q: vec![0.0; dof],
-                dq_cmd: vec![0.0; dof],
+                q: vec![0.0; nq],
+                dq_cmd: vec![0.0; nv],
             })
             .collect();
         Self {
@@ -1126,10 +1136,11 @@ impl CommandSink for RingCommandSink {
     ) -> Result<(), PipelineError> {
         let cap = self.slots.len();
         let slot = &mut self.slots[self.head];
-        let n = slot.q.len().min(q_current.len());
+        let nq_copy = slot.q.len().min(q_current.len());
+        let nv_copy = slot.dq_cmd.len().min(dq_cmd.len());
         slot.time_s = time_s;
-        slot.q[..n].copy_from_slice(&q_current[..n]);
-        slot.dq_cmd[..n].copy_from_slice(&dq_cmd[..n]);
+        slot.q[..nq_copy].copy_from_slice(&q_current[..nq_copy]);
+        slot.dq_cmd[..nv_copy].copy_from_slice(&dq_cmd[..nv_copy]);
         self.head = (self.head + 1) % cap;
         self.len = (self.len + 1).min(cap);
         self.total_written += 1;
@@ -1183,8 +1194,10 @@ where
     config: SyncPipelineConfig,
     manifold: Option<Box<dyn ConstraintManifold + Send>>,
     q: Vec<f64>,
+    q_next: Vec<f64>,
     dq: Vec<f64>,
     q_ref: Vec<f64>,
+    qdot_ref: Vec<f64>,
     dq_ref: Vec<f64>,
     ddq_ref: Vec<f64>,
     dq_cmd: Vec<f64>,
@@ -1221,7 +1234,8 @@ where
         config: SyncPipelineConfig,
     ) -> Result<Self, PipelineError> {
         scene.model().validate_configuration(q_init.as_slice())?;
-        let dof = scene.model().dof();
+        let nq = scene.model().nq();
+        let nv = scene.model().nv();
         let rev = scene.scene_revision();
         Ok(Self {
             scene,
@@ -1234,11 +1248,13 @@ where
             config,
             manifold: None,
             q: q_init.0.clone(),
-            dq: vec![0.0; dof],
+            q_next: q_init.0.clone(),
+            dq: vec![0.0; nv],
             q_ref: q_init.0,
-            dq_ref: vec![0.0; dof],
-            ddq_ref: vec![0.0; dof],
-            dq_cmd: vec![0.0; dof],
+            qdot_ref: vec![0.0; nq],
+            dq_ref: vec![0.0; nv],
+            ddq_ref: vec![0.0; nq],
+            dq_cmd: vec![0.0; nv],
             time_s: 0.0,
             last_planner_eval_s: -config.planner_period_s.abs(),
             force_planner_eval: true,
@@ -1283,9 +1299,10 @@ where
     /// Overwrites measured state `(q, dq)` (for external plant feedback when `integrate_state == false`).
     pub fn set_state(&mut self, q: &[f64], dq: &[f64]) -> Result<(), PipelineError> {
         self.scene.model().validate_configuration(q)?;
-        if dq.len() != self.scene.model().dof() {
+        let nv = self.scene.model().nv();
+        if dq.len() != nv {
             return Err(PipelineError::Robot(RobotError::WrongDof {
-                expected: self.scene.model().dof(),
+                expected: nv,
                 actual: dq.len(),
             }));
         }
@@ -1425,16 +1442,20 @@ where
             }
         }
 
-        let dof = self.scene.model().dof();
         if let Some(ref traj) = self.active_trajectory {
             traj.sample_into(
                 self.time_s,
                 &mut self.q_ref,
-                &mut self.dq_ref,
+                &mut self.qdot_ref,
                 &mut self.ddq_ref,
             );
+            self.scene.model().normalize_configuration(&mut self.q_ref);
+            self.scene
+                .model()
+                .qdot_to_velocity(&self.q_ref, &self.qdot_ref, &mut self.dq_ref);
         } else {
             self.q_ref.copy_from_slice(&self.q);
+            self.qdot_ref.fill(0.0);
             self.dq_ref.fill(0.0);
         }
 
@@ -1454,15 +1475,11 @@ where
             .send_command(self.time_s, &self.q, &self.dq_cmd, dt)?;
 
         if self.config.integrate_state {
-            let limits = self.scene.model().dof_limits();
-            for d in 0..dof {
-                self.dq[d] = self.dq_cmd[d];
-                let mut next_q = self.q[d] + self.dq_cmd[d] * dt;
-                if self.config.clamp_to_limits {
-                    next_q = limits[d].position.clamp(next_q);
-                }
-                self.q[d] = next_q;
-            }
+            self.dq.copy_from_slice(&self.dq_cmd);
+            self.q_next.copy_from_slice(&self.q);
+            self.scene
+                .model()
+                .integrate_velocity(&self.q_next, &self.dq_cmd, dt, &mut self.q);
         }
         self.time_s += dt;
 
@@ -1520,13 +1537,21 @@ struct RtTelemetrySnapshot {
 }
 
 impl RtTelemetrySnapshot {
-    fn from_state(time_s: f64, q: &[f64]) -> Self {
+    fn from_state(time_s: f64, q: &[f64], nv: usize) -> Self {
         Self {
             time_s,
             plan_id: 0,
             q: q.to_vec(),
-            dq: vec![0.0; q.len()],
+            dq: vec![0.0; nv],
         }
+    }
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -1589,7 +1614,8 @@ impl SplitPipeline {
     {
         scene.model().validate_configuration(q_init.as_slice())?;
         let model = scene.model().clone();
-        let dof = model.dof();
+        let nq = model.nq();
+        let nv = model.nv();
         let initial_rev = scene.scene_revision();
 
         let initial_packet = RtControlPacket {
@@ -1601,7 +1627,7 @@ impl SplitPipeline {
             env: scene.env().clone(),
         };
         let (mut packet_tx, packet_rx) = TripleBuffer::new(initial_packet);
-        let initial_telemetry = RtTelemetrySnapshot::from_state(0.0, q_init.as_slice());
+        let initial_telemetry = RtTelemetrySnapshot::from_state(0.0, q_init.as_slice(), nv);
         let (telemetry_tx, mut telemetry_rx) = TripleBuffer::new(initial_telemetry);
 
         let stats = Arc::new(SharedStats::default());
@@ -1611,6 +1637,8 @@ impl SplitPipeline {
         let worker_stats = Arc::clone(&stats);
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown_flag);
+        let worker_alive = Arc::new(AtomicBool::new(true));
+        let worker_alive_thread = Arc::clone(&worker_alive);
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let worker_q_init = q_init.0.clone();
@@ -1618,6 +1646,7 @@ impl SplitPipeline {
         let join_handle = thread::Builder::new()
             .name("unrust-it-split-planner".to_string())
             .spawn(move || {
+                let _alive_guard = AliveGuard(worker_alive_thread);
                 let mut current_goal: Option<PipelineGoal> = None;
                 let mut goal_revision: u64 = 0;
                 let mut next_plan_id: u64 = 1;
@@ -1631,6 +1660,11 @@ impl SplitPipeline {
 
                     match cmd_rx.recv_timeout(config.planner_period) {
                         Ok(first_cmd) => {
+                            if telemetry_rx.try_acquire_latest() {
+                                let snap = telemetry_rx.latest();
+                                last_time_s = snap.time_s;
+                                last_q.copy_from_slice(&snap.q);
+                            }
                             let mut handle_cmd = |cmd: WorkerCommand| -> bool {
                                 match cmd {
                                     WorkerCommand::SetGoal(g) => {
@@ -1731,8 +1765,8 @@ impl SplitPipeline {
                                 need_replan = true;
                             }
                             HorizonStatus::Valid { .. } | HorizonStatus::GoalReached => {
-                                if scene_changed || force_check && active_traj.is_some() {
-                                    publish_new_packet = scene_changed;
+                                if scene_changed {
+                                    publish_new_packet = true;
                                 }
                             }
                         }
@@ -1741,6 +1775,11 @@ impl SplitPipeline {
                             let start_cfg = Configuration::new(last_q.clone());
                             match planner.plan_waypoints(&scene, &start_cfg, goal) {
                                 Ok(waypoints) => {
+                                    if telemetry_rx.try_acquire_latest() {
+                                        let snap = telemetry_rx.latest();
+                                        last_time_s = snap.time_s;
+                                        last_q.copy_from_slice(&snap.q);
+                                    }
                                     let plan_id = next_plan_id;
                                     next_plan_id += 1;
                                     match parameterizer.parameterize(
@@ -1823,16 +1862,18 @@ impl SplitPipeline {
             sink,
             packet_rx,
             telemetry_tx,
+            worker_alive,
             manifold: None,
             q: q_init.0.clone(),
-            dq: vec![0.0; dof],
+            q_next: q_init.0.clone(),
+            dq: vec![0.0; nv],
             q_ref: q_init.0,
-            dq_ref: vec![0.0; dof],
-            ddq_ref: vec![0.0; dof],
-            dq_cmd: vec![0.0; dof],
+            qdot_ref: vec![0.0; nq],
+            dq_ref: vec![0.0; nv],
+            ddq_ref: vec![0.0; nq],
+            dq_cmd: vec![0.0; nv],
             time_s: 0.0,
             integrate_state: config.integrate_state,
-            clamp_to_limits: config.clamp_to_limits,
             active_plan_id: 0,
             active_scene_revision: initial_rev,
         };
@@ -1862,16 +1903,18 @@ where
     sink: S,
     packet_rx: TripleBufferConsumer<RtControlPacket>,
     telemetry_tx: TripleBufferProducer<RtTelemetrySnapshot>,
+    worker_alive: Arc<AtomicBool>,
     manifold: Option<Box<dyn ConstraintManifold + Send>>,
     q: Vec<f64>,
+    q_next: Vec<f64>,
     dq: Vec<f64>,
     q_ref: Vec<f64>,
+    qdot_ref: Vec<f64>,
     dq_ref: Vec<f64>,
     ddq_ref: Vec<f64>,
     dq_cmd: Vec<f64>,
     time_s: f64,
     integrate_state: bool,
-    clamp_to_limits: bool,
     active_plan_id: u64,
     active_scene_revision: u64,
 }
@@ -1901,14 +1944,18 @@ where
         if packet.used_fallback_hold {
             let n = self.q_ref.len().min(packet.fallback_hold_q.len());
             self.q_ref[..n].copy_from_slice(&packet.fallback_hold_q[..n]);
+            self.qdot_ref.fill(0.0);
             self.dq_ref.fill(0.0);
         } else {
             packet.trajectory.sample_into(
                 self.time_s,
                 &mut self.q_ref,
-                &mut self.dq_ref,
+                &mut self.qdot_ref,
                 &mut self.ddq_ref,
             );
+            self.model.normalize_configuration(&mut self.q_ref);
+            self.model
+                .qdot_to_velocity(&self.q_ref, &self.qdot_ref, &mut self.dq_ref);
         }
 
         let manifold_ref = self.manifold.as_deref().map(|m| m as &dyn ConstraintManifold);
@@ -1926,17 +1973,11 @@ where
         self.sink
             .send_command(self.time_s, &self.q, &self.dq_cmd, dt)?;
 
-        let dof = self.model.dof();
         if self.integrate_state {
-            let limits = self.model.dof_limits();
-            for d in 0..dof {
-                self.dq[d] = self.dq_cmd[d];
-                let mut next_q = self.q[d] + self.dq_cmd[d] * dt;
-                if self.clamp_to_limits {
-                    next_q = limits[d].position.clamp(next_q);
-                }
-                self.q[d] = next_q;
-            }
+            self.dq.copy_from_slice(&self.dq_cmd);
+            self.q_next.copy_from_slice(&self.q);
+            self.model
+                .integrate_velocity(&self.q_next, &self.dq_cmd, dt, &mut self.q);
         }
         self.time_s += dt;
 
@@ -1960,15 +2001,22 @@ where
     /// Overwrites measured state `(q, dq)` when driving an external plant (`integrate_state == false`).
     pub fn set_state(&mut self, q: &[f64], dq: &[f64]) -> Result<(), PipelineError> {
         self.model.validate_configuration(q)?;
-        if dq.len() != self.model.dof() {
+        let nv = self.model.nv();
+        if dq.len() != nv {
             return Err(PipelineError::Robot(RobotError::WrongDof {
-                expected: self.model.dof(),
+                expected: nv,
                 actual: dq.len(),
             }));
         }
         self.q.copy_from_slice(q);
         self.dq.copy_from_slice(dq);
         Ok(())
+    }
+
+    /// Returns `true` while the background planner worker thread has not exited or panicked.
+    #[inline]
+    pub fn is_worker_alive(&self) -> bool {
+        self.worker_alive.load(Ordering::Acquire)
     }
 
     /// Current joint positions `q`.

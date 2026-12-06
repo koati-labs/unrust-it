@@ -436,8 +436,20 @@ pub fn load_gltf_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Result<Triangle
             idx: usize,
             parent_mat: Matrix4<f64>,
             nodes: &[serde_json::Value],
+            on_stack: &mut [bool],
+            visit_count: &mut usize,
             out: &mut Vec<(usize, Matrix4<f64>)>,
-        ) {
+        ) -> Result<(), MeshError> {
+            if on_stack[idx] {
+                return Err(MeshError::InvalidFormat("cyclic glTF node hierarchy".into()));
+            }
+            *visit_count += 1;
+            if *visit_count > 100_000 {
+                return Err(MeshError::InvalidFormat(
+                    "glTF node traversal limit exceeded".into(),
+                ));
+            }
+            on_stack[idx] = true;
             let n = &nodes[idx];
             let local = parse_gltf_node_matrix(n);
             let world = parent_mat * local;
@@ -448,16 +460,30 @@ pub fn load_gltf_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Result<Triangle
                 for ch in children {
                     if let Some(ci) = ch.as_u64() {
                         if (ci as usize) < nodes.len() {
-                            visit_node(ci as usize, world, nodes, out);
+                            visit_node(ci as usize, world, nodes, on_stack, visit_count, out)?;
                         }
                     }
                 }
             }
+            on_stack[idx] = false;
+            Ok(())
         }
+        let mut on_stack = vec![false; nodes.len()];
+        let mut visit_count = 0usize;
         for (i, &is_child) in child_set.iter().enumerate() {
             if !is_child {
-                visit_node(i, Matrix4::identity(), nodes, &mut mesh_instances);
+                visit_node(
+                    i,
+                    Matrix4::identity(),
+                    nodes,
+                    &mut on_stack,
+                    &mut visit_count,
+                    &mut mesh_instances,
+                )?;
             }
+        }
+        if !nodes.is_empty() && mesh_instances.is_empty() && child_set.iter().all(|&c| c) {
+            return Err(MeshError::InvalidFormat("cyclic glTF root nodes".into()));
         }
     }
     if mesh_instances.is_empty() {
@@ -500,6 +526,7 @@ pub fn load_gltf_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Result<Triangle
                 out_vertices.push([tp.x, tp.y, tp.z]);
             }
 
+            let max_v = positions.len() as u32;
             if let Some(idx_acc_idx) = prim.get("indices").and_then(|v| v.as_u64()) {
                 let raw_idx = read_gltf_indices(
                     accessors,
@@ -508,6 +535,12 @@ pub fn load_gltf_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Result<Triangle
                     idx_acc_idx as usize,
                 )?;
                 for tri in raw_idx.as_chunks::<3>().0 {
+                    if tri[0] >= max_v || tri[1] >= max_v || tri[2] >= max_v {
+                        return Err(MeshError::InvalidFormat(format!(
+                            "glTF triangle index {:?} out of bounds (len = {max_v})",
+                            tri
+                        )));
+                    }
                     out_indices.push([base_v + tri[0], base_v + tri[1], base_v + tri[2]]);
                 }
             } else {
@@ -554,12 +587,17 @@ fn parse_gltf_node_matrix(node: &serde_json::Value) -> Matrix4<f64> {
         .and_then(|v| v.as_array())
         .filter(|a| a.len() == 4)
         .map(|a| {
-            UnitQuaternion::new_normalize(Quaternion::new(
+            let q = Quaternion::new(
                 a[3].as_f64().unwrap_or(1.0),
                 a[0].as_f64().unwrap_or(0.0),
                 a[1].as_f64().unwrap_or(0.0),
                 a[2].as_f64().unwrap_or(0.0),
-            ))
+            );
+            if q.coords.iter().all(|v| v.is_finite()) && q.norm_squared() > 1e-12 {
+                UnitQuaternion::new_normalize(q)
+            } else {
+                UnitQuaternion::identity()
+            }
         })
         .unwrap_or_else(UnitQuaternion::identity);
     let s = node
@@ -615,7 +653,9 @@ fn accessor_slice<'a>(
     let buf = buffers
         .get(buf_idx)
         .ok_or_else(|| MeshError::InvalidFormat(format!("glTF buffer {buf_idx} out of bounds")))?;
-    let start = bv_off + acc_off;
+    let start = bv_off
+        .checked_add(acc_off)
+        .ok_or_else(|| MeshError::InvalidFormat("glTF buffer offset overflow".into()))?;
     if start > buf.len() {
         return Err(MeshError::InvalidFormat("glTF accessor offset out of bounds".into()));
     }
@@ -635,8 +675,14 @@ fn read_gltf_vec3_f32(
         )));
     }
     let step = if stride == 0 { 12 } else { stride };
-    if count > 0 && (count - 1) * step + 12 > data.len() {
-        return Err(MeshError::InvalidFormat("glTF POSITION buffer truncated".into()));
+    if count > 0 {
+        let end = (count - 1)
+            .checked_mul(step)
+            .and_then(|o| o.checked_add(12))
+            .ok_or_else(|| MeshError::InvalidFormat("glTF POSITION buffer overflow".into()))?;
+        if end > data.len() {
+            return Err(MeshError::InvalidFormat("glTF POSITION buffer truncated".into()));
+        }
     }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
@@ -667,8 +713,14 @@ fn read_gltf_indices(
         }
     };
     let step = if stride == 0 { elem_size } else { stride };
-    if count > 0 && (count - 1) * step + elem_size > data.len() {
-        return Err(MeshError::InvalidFormat("glTF index buffer truncated".into()));
+    if count > 0 {
+        let end = (count - 1)
+            .checked_mul(step)
+            .and_then(|o| o.checked_add(elem_size))
+            .ok_or_else(|| MeshError::InvalidFormat("glTF index buffer overflow".into()))?;
+        if end > data.len() {
+            return Err(MeshError::InvalidFormat("glTF index buffer truncated".into()));
+        }
     }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
@@ -870,4 +922,68 @@ fn fit_spheres_to_convex_points(points: &[ParryVector], max_spheres: usize) -> V
         out.push(BoundingSphere::new(Point3::from(sc), r.max(1e-4)));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gltf_rejects_cyclic_nodes_and_oob_triangle_indices() {
+        let cyclic_gltf = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAA", "byteLength": 12 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 12 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3" }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "nodes": [
+                { "children": [1] },
+                { "mesh": 0, "children": [2] },
+                { "children": [1] }
+            ]
+        });
+        let err = load_gltf_bytes(cyclic_gltf.to_string().as_bytes(), None);
+        assert!(matches!(err, Err(MeshError::InvalidFormat(_))));
+
+        // 3 vertices (9 floats = 36 bytes) + 3 u16 indices referencing OOB vertex index 99
+        let mut raw_bytes = vec![0u8; 36 + 6];
+        raw_bytes[0..4].copy_from_slice(&0.0_f32.to_le_bytes());
+        raw_bytes[12..16].copy_from_slice(&1.0_f32.to_le_bytes());
+        raw_bytes[28..32].copy_from_slice(&1.0_f32.to_le_bytes());
+        raw_bytes[36..38].copy_from_slice(&0_u16.to_le_bytes());
+        raw_bytes[38..40].copy_from_slice(&1_u16.to_le_bytes());
+        raw_bytes[40..42].copy_from_slice(&99_u16.to_le_bytes());
+        let b64 = encode_base64_for_test(&raw_bytes);
+        let oob_gltf = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "uri": format!("data:application/octet-stream;base64,{b64}"), "byteLength": raw_bytes.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }]
+        });
+        let err2 = load_gltf_bytes(oob_gltf.to_string().as_bytes(), None);
+        assert!(matches!(err2, Err(MeshError::InvalidFormat(_))));
+    }
+
+    fn encode_base64_for_test(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        }
+        out
+    }
 }

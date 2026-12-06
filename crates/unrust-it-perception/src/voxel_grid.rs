@@ -79,7 +79,9 @@ pub struct DynamicVoxelGrid {
     inv_voxel_size: f32,
     /// Flattened `Z -> Y -> X` log-odds occupancy values.
     log_odds: Vec<i8>,
-    /// Last hit timestamp (seconds, `-1.0` = never hit).
+    /// Relative epoch anchored to the first observed timestamp so `last_hit_s` preserves `f32` precision.
+    epoch_s: Option<f64>,
+    /// Last hit timestamp in seconds relative to `epoch_s` (`f32::NEG_INFINITY` = never hit).
     last_hit_s: Vec<f32>,
     /// Per-voxel frame stamp preventing duplicate free-space decrements within the same scan.
     ray_stamp: Vec<u32>,
@@ -107,7 +109,8 @@ impl DynamicVoxelGrid {
             config,
             inv_voxel_size: 1.0 / config.voxel_size,
             log_odds: vec![0; total],
-            last_hit_s: vec![-1.0; total],
+            epoch_s: None,
+            last_hit_s: vec![f32::NEG_INFINITY; total],
             ray_stamp: vec![0; total],
             current_stamp: 0,
             edt_x: vec![INF_SQ; total],
@@ -121,12 +124,22 @@ impl DynamicVoxelGrid {
         &self.config
     }
 
-    /// Resets all voxels to unknown (`log_odds = 0`, `last_hit_s = -1.0`).
+    /// Resets all voxels to unknown (`log_odds = 0`, `last_hit_s = -inf`).
     pub fn clear(&mut self) {
         self.log_odds.fill(0);
-        self.last_hit_s.fill(-1.0);
+        self.epoch_s = None;
+        self.last_hit_s.fill(f32::NEG_INFINITY);
         self.ray_stamp.fill(0);
         self.current_stamp = 0;
+    }
+
+    #[inline]
+    fn relative_time_f32(&mut self, timestamp_s: f64) -> f32 {
+        if !timestamp_s.is_finite() {
+            return 0.0;
+        }
+        let epoch = *self.epoch_s.get_or_insert(timestamp_s);
+        (timestamp_s - epoch) as f32
     }
 
     /// Returns the linear index for `(ix, iy, iz)` in `Z -> Y -> X` order.
@@ -138,6 +151,9 @@ impl DynamicVoxelGrid {
     /// Converts a world-space point into integer voxel indices if inside the grid bounds.
     #[inline]
     pub fn world_to_voxel(&self, p: [f32; 3]) -> Option<[usize; 3]> {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return None;
+        }
         let fx = ((p[0] - self.config.origin[0]) * self.inv_voxel_size).floor() as isize;
         let fy = ((p[1] - self.config.origin[1]) * self.inv_voxel_size).floor() as isize;
         let fz = ((p[2] - self.config.origin[2]) * self.inv_voxel_size).floor() as isize;
@@ -215,7 +231,7 @@ impl DynamicVoxelGrid {
         timestamp_s: f64,
     ) {
         self.advance_stamp();
-        let ts = timestamp_s as f32;
+        let ts = self.relative_time_f32(timestamp_s);
         let hit_delta = self.config.log_odds_hit;
         let max_lo = self.config.log_odds_max;
 
@@ -249,7 +265,7 @@ impl DynamicVoxelGrid {
         detections: &[CompensatedRadarDetection],
         timestamp_s: f64,
     ) {
-        let ts = timestamp_s as f32;
+        let ts = self.relative_time_f32(timestamp_s);
         let horizon = self.config.radar_horizon_s.max(0.0);
         let radius = self.config.radar_capsule_radius_m.max(0.5 * self.config.voxel_size);
         let r_sq = radius * radius;
@@ -320,13 +336,19 @@ impl DynamicVoxelGrid {
 
     /// Decays any occupied dynamic voxel whose last hit is older than `config.ttl_s` back to `0`.
     pub fn decay_ttl(&mut self, now_s: f64) {
-        let now = now_s as f32;
+        let Some(epoch) = self.epoch_s else {
+            return;
+        };
+        if !now_s.is_finite() {
+            return;
+        }
+        let now = (now_s - epoch) as f32;
         let ttl = self.config.ttl_s as f32;
         let thresh = self.config.occ_threshold;
         for (lo, ts) in self.log_odds.iter_mut().zip(self.last_hit_s.iter_mut()) {
-            if *lo >= thresh && *ts >= 0.0 && (now - *ts) > ttl {
+            if *lo >= thresh && ts.is_finite() && (now - *ts) > ttl {
                 *lo = 0;
-                *ts = -1.0;
+                *ts = f32::NEG_INFINITY;
             }
         }
     }
@@ -354,6 +376,7 @@ impl DynamicVoxelGrid {
         // Fast path: no dynamic obstacles currently occupied
         if !self.log_odds.iter().any(|&v| v >= thresh) {
             out_dyn_esdf.distances.fill(trunc);
+            out_dyn_esdf.bump_generation();
             return Ok(());
         }
 
@@ -433,6 +456,7 @@ impl DynamicVoxelGrid {
                     dst_slice[iy * nx..(iy + 1) * nx].copy_from_slice(src_row);
                 }
             });
+        out_dyn_esdf.bump_generation();
 
         Ok(())
     }
@@ -460,6 +484,7 @@ impl DynamicVoxelGrid {
             .for_each(|((dst, &s), &d)| {
                 *dst = s.min(d);
             });
+        out_fused.bump_generation();
         Ok(())
     }
 
@@ -493,6 +518,15 @@ impl DynamicVoxelGrid {
 
     /// 3D Amanatides-Woo DDA traversal clearing all intermediate voxels strictly before `end_w`.
     fn trace_dda_clear(&mut self, start_w: [f32; 3], end_w: [f32; 3]) {
+        if !start_w[0].is_finite()
+            || !start_w[1].is_finite()
+            || !start_w[2].is_finite()
+            || !end_w[0].is_finite()
+            || !end_w[1].is_finite()
+            || !end_w[2].is_finite()
+        {
+            return;
+        }
         let inv = self.inv_voxel_size;
         let ox = self.config.origin[0];
         let oy = self.config.origin[1];
@@ -508,10 +542,52 @@ impl DynamicVoxelGrid {
             (end_w[1] - oy) * inv,
             (end_w[2] - oz) * inv,
         ];
+        let dir = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
 
-        let mut ix = p0[0].floor() as isize;
-        let mut iy = p0[1].floor() as isize;
-        let mut iz = p0[2].floor() as isize;
+        let nx = self.config.dims[0] as isize;
+        let ny = self.config.dims[1] as isize;
+        let nz = self.config.dims[2] as isize;
+        let dims_f = [nx as f32, ny as f32, nz as f32];
+
+        // Clip ray segment t in [0, 1] against grid bounds [0, dims] so external cameras
+        // enter directly at the grid boundary without burning max_steps in empty air.
+        let mut t_enter = 0.0_f32;
+        let mut t_exit = 1.0_f32;
+        for a in 0..3 {
+            let max_b = dims_f[a];
+            if dir[a].abs() < 1e-12 {
+                if p0[a] < 0.0 || p0[a] >= max_b {
+                    return;
+                }
+            } else {
+                let inv_d = 1.0 / dir[a];
+                let mut t0 = (0.0 - p0[a]) * inv_d;
+                let mut t1 = (max_b - p0[a]) * inv_d;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                t_enter = t_enter.max(t0);
+                t_exit = t_exit.min(t1);
+                if t_enter > t_exit {
+                    return;
+                }
+            }
+        }
+
+        let t_start = if t_enter > 0.0 {
+            (t_enter + 1e-5).min(t_exit)
+        } else {
+            0.0
+        };
+        let ps = [
+            p0[0] + dir[0] * t_start,
+            p0[1] + dir[1] * t_start,
+            p0[2] + dir[2] * t_start,
+        ];
+
+        let mut ix = (ps[0].floor() as isize).clamp(0, nx - 1);
+        let mut iy = (ps[1].floor() as isize).clamp(0, ny - 1);
+        let mut iz = (ps[2].floor() as isize).clamp(0, nz - 1);
 
         let ex = p1[0].floor() as isize;
         let ey = p1[1].floor() as isize;
@@ -521,7 +597,6 @@ impl DynamicVoxelGrid {
             return;
         }
 
-        let dir = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let step_x: isize = if dir[0] > 0.0 {
             1
         } else if dir[0] < 0.0 {
@@ -544,13 +619,10 @@ impl DynamicVoxelGrid {
             0
         };
 
-        let (mut t_max_x, t_delta_x) = init_dda_axis(p0[0], ix, dir[0], step_x);
-        let (mut t_max_y, t_delta_y) = init_dda_axis(p0[1], iy, dir[1], step_y);
-        let (mut t_max_z, t_delta_z) = init_dda_axis(p0[2], iz, dir[2], step_z);
+        let (mut t_max_x, t_delta_x) = init_dda_axis(ps[0], ix, dir[0], step_x);
+        let (mut t_max_y, t_delta_y) = init_dda_axis(ps[1], iy, dir[1], step_y);
+        let (mut t_max_z, t_delta_z) = init_dda_axis(ps[2], iz, dir[2], step_z);
 
-        let nx = self.config.dims[0] as isize;
-        let ny = self.config.dims[1] as isize;
-        let nz = self.config.dims[2] as isize;
         let max_steps = (nx + ny + nz + 8) as usize;
 
         let miss_delta = self.config.log_odds_miss;
@@ -558,17 +630,20 @@ impl DynamicVoxelGrid {
         let stamp = self.current_stamp;
 
         for _ in 0..max_steps {
-            if ix == ex && iy == ey && iz == ez {
+            if (ix == ex && iy == ey && iz == ez)
+                || ix < 0
+                || iy < 0
+                || iz < 0
+                || ix >= nx
+                || iy >= ny
+                || iz >= nz
+            {
                 break;
             }
-            if ix >= 0 && iy >= 0 && iz >= 0 && ix < nx && iy < ny && iz < nz {
-                let idx = ((iz as usize) * (ny as usize) + (iy as usize)) * (nx as usize)
-                    + (ix as usize);
-                if self.ray_stamp[idx] != stamp {
-                    self.ray_stamp[idx] = stamp;
-                    self.log_odds[idx] =
-                        self.log_odds[idx].saturating_add(miss_delta).max(min_lo);
-                }
+            let idx = ((iz as usize) * (ny as usize) + (iy as usize)) * (nx as usize) + (ix as usize);
+            if self.ray_stamp[idx] != stamp {
+                self.ray_stamp[idx] = stamp;
+                self.log_odds[idx] = self.log_odds[idx].saturating_add(miss_delta).max(min_lo);
             }
 
             if t_max_x < t_max_y {
@@ -664,5 +739,66 @@ fn edt_1d(f: &[f32], out_d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
         let vk = v[k];
         let diff = qf - vk as f32;
         *dst = diff * diff + f[vk];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_voxel_grid_handles_unix_epoch_ttl_nan_and_external_dda_clearing() {
+        let cfg = DynamicVoxelConfig {
+            origin: [-0.5, -0.5, 0.0],
+            voxel_size: 0.05,
+            dims: [20, 20, 20],
+            ttl_s: 1.5,
+            ..Default::default()
+        };
+        let mut grid = DynamicVoxelGrid::new(cfg).unwrap();
+
+        // NaN coordinates must never map to voxel [0, 0, 0]
+        assert_eq!(grid.world_to_voxel([f32::NAN, 0.0, 0.2]), None);
+        assert_eq!(grid.world_to_voxel([0.0, f32::INFINITY, 0.2]), None);
+
+        // Integrate an obstacle at real Unix epoch timestamp (~1.79e9 s)
+        let mut cloud = FilteredCloudSoA::with_capacity(8);
+        cloud.len = 1;
+        cloud.x[0] = 0.02;
+        cloud.y[0] = 0.02;
+        cloud.z[0] = 0.52;
+        cloud.tags[0] = PointTag::ObstacleHit;
+
+        let t0 = 1_790_000_000.0_f64;
+        grid.integrate_filtered_cloud([0.0, 0.0, 4.0], &cloud, t0);
+        grid.integrate_filtered_cloud([0.0, 0.0, 4.0], &cloud, t0 + 0.1);
+        assert!(grid.occupied_count() >= 1);
+
+        // Should still be alive before ttl_s elapses, and expire immediately after ttl_s
+        grid.decay_ttl(t0 + 1.0);
+        assert!(grid.occupied_count() >= 1);
+        grid.decay_ttl(t0 + 1.7);
+        assert_eq!(
+            grid.occupied_count(),
+            0,
+            "Unix-epoch timestamps must preserve sub-second TTL decay precision"
+        );
+
+        // External overhead Eye-to-Hand camera far outside grid (z = 4.0 > 1.0) must still clear
+        // a vacated voxel at z = 0.52 when a ray passes through it to z = 0.12
+        grid.integrate_filtered_cloud([0.0, 0.0, 4.0], &cloud, t0 + 2.0);
+        assert!(grid.occupied_count() >= 1);
+
+        cloud.x[0] = 0.02;
+        cloud.y[0] = 0.02;
+        cloud.z[0] = 0.12;
+        for step in 0..6 {
+            grid.integrate_filtered_cloud([0.0, 0.0, 4.0], &cloud, t0 + 2.1 + 0.03 * step as f64);
+        }
+        let target_voxel = grid.world_to_voxel([0.02, 0.02, 0.52]).unwrap();
+        assert!(
+            !grid.is_occupied(target_voxel[0], target_voxel[1], target_voxel[2]),
+            "External camera outside grid AABB must slab-clip and DDA-clear vacated voxels"
+        );
     }
 }

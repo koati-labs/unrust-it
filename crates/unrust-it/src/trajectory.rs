@@ -2,7 +2,7 @@
 //! TOPP-RA time-optimal path parameterization, and online jerk-limited trajectory generation.
 
 use crate::planner::PlannerError;
-use crate::robot::{Configuration, KinodynamicLimits};
+use crate::robot::{Configuration, JointType, KinodynamicLimits, MultiRobotModel};
 
 /// A time-indexed kinodynamic state along a trajectory.
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +118,20 @@ impl CubicSplinePath {
         }
 
         Some(Self { dof, knots, coeffs })
+    }
+
+    /// Unwraps $SO(2)$ continuous/planar yaw angles and aligns antipodal `Floating` quaternions
+    /// on `model` before fitting a $C^2$ natural cubic spline through `waypoints`.
+    pub fn from_waypoints_on_model(
+        model: &MultiRobotModel,
+        waypoints: &[Configuration],
+    ) -> Option<Self> {
+        if waypoints.is_empty() {
+            return None;
+        }
+        let mut unwrapped = waypoints.to_vec();
+        model.unwrap_continuous_path(&mut unwrapped);
+        Self::from_waypoints(&unwrapped)
     }
 
     /// Total arc length $L$ of the spline path.
@@ -519,6 +533,55 @@ impl JerkLimitedTrajectory {
             duration: t_sync,
             coeffs,
         }
+    }
+
+    /// Model-aware constructor wrapping target $SO(2)$ angles (Continuous / Planar yaw) to the
+    /// shortest geodesic branch relative to `q0` and aligning `Floating` quaternion hemispheres.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_boundary_on_model(
+        model: &MultiRobotModel,
+        q0: &[f64],
+        v0: &[f64],
+        a0: &[f64],
+        qf: &[f64],
+        vf: &[f64],
+        af: &[f64],
+        min_duration: f64,
+    ) -> Self {
+        let nq = model.nq();
+        assert_eq!(q0.len(), nq);
+        assert_eq!(qf.len(), nq);
+        let mut qf_unwrapped = qf.to_vec();
+        for q_idx in 0..nq {
+            if model.is_q_continuous_angle(q_idx) {
+                qf_unwrapped[q_idx] = q0[q_idx] + model.dof_signed_diff(q_idx, q0[q_idx], qf[q_idx]);
+            }
+        }
+        for joint in model.joints() {
+            if matches!(joint.joint_type, JointType::Floating) {
+                if let Some(qi) = joint.q_index {
+                    let dot = q0[qi + 3] * qf_unwrapped[qi + 3]
+                        + q0[qi + 4] * qf_unwrapped[qi + 4]
+                        + q0[qi + 5] * qf_unwrapped[qi + 5]
+                        + q0[qi + 6] * qf_unwrapped[qi + 6];
+                    if dot < 0.0 {
+                        for off in 3..7 {
+                            qf_unwrapped[qi + off] = -qf_unwrapped[qi + off];
+                        }
+                    }
+                }
+            }
+        }
+        Self::generate(
+            q0,
+            v0,
+            a0,
+            &qf_unwrapped,
+            vf,
+            af,
+            model.dof_limits(),
+            min_duration,
+        )
     }
 
     /// Actuated degrees of freedom along this trajectory.

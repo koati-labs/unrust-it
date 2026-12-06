@@ -243,7 +243,17 @@ pub unsafe extern "C" fn unrust_solve_ik_ee(
         }
         let p = unsafe { std::slice::from_raw_parts(target_pose_7, 7) };
         let seed = unsafe { std::slice::from_raw_parts(q_seed, nq) };
-        let rot = UnitQuaternion::new_normalize(Quaternion::new(p[6], p[3], p[4], p[5]));
+        if !p.iter().all(|v| v.is_finite())
+            || !seed.iter().all(|v| v.is_finite())
+            || !tolerance.is_finite()
+        {
+            return UNRUST_ERR_INVALID_ARG;
+        }
+        let q_raw = Quaternion::new(p[6], p[3], p[4], p[5]);
+        if q_raw.norm_squared() < 1e-12 {
+            return UNRUST_ERR_INVALID_ARG;
+        }
+        let rot = UnitQuaternion::new_normalize(q_raw);
         let iso = Isometry3::from_parts(Translation3::new(p[0], p[1], p[2]), rot);
         match c.scene.model().solve_ik_dls(
             &[TaskPose::new(c.ee_frame, iso)],
@@ -316,7 +326,13 @@ pub unsafe extern "C" fn unrust_add_sphere_obstacle(
     radius: f64,
     out_token: *mut u32,
 ) -> i32 {
-    if ctx.is_null() || out_token.is_null() || radius <= 0.0 {
+    if ctx.is_null()
+        || out_token.is_null()
+        || !x.is_finite()
+        || !y.is_finite()
+        || !z.is_finite()
+        || !(radius.is_finite() && radius > 0.0)
+    {
         return UNRUST_ERR_INVALID_ARG;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -356,7 +372,7 @@ pub unsafe extern "C" fn unrust_update_obstacle_kinematics(
     vy: f64,
     vz: f64,
 ) -> i32 {
-    if ctx.is_null() {
+    if ctx.is_null() || ![x, y, z, vx, vy, vz].iter().all(|v| v.is_finite()) {
         return UNRUST_ERR_INVALID_ARG;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -426,6 +442,7 @@ pub unsafe extern "C" fn unrust_servo_step_joint_ref(
         || q_ref.is_null()
         || dq_ref.is_null()
         || out_dq_cmd.is_null()
+        || !kp.is_finite()
     {
         return UNRUST_ERR_INVALID_ARG;
     }
@@ -438,6 +455,13 @@ pub unsafe extern "C" fn unrust_servo_step_joint_ref(
         let dq_c = unsafe { std::slice::from_raw_parts(dq_current, nv) };
         let q_r = unsafe { std::slice::from_raw_parts(q_ref, nq) };
         let dq_r = unsafe { std::slice::from_raw_parts(dq_ref, nv) };
+        if !q_c.iter().all(|v| v.is_finite())
+            || !dq_c.iter().all(|v| v.is_finite())
+            || !q_r.iter().all(|v| v.is_finite())
+            || !dq_r.iter().all(|v| v.is_finite())
+        {
+            return UNRUST_ERR_INVALID_ARG;
+        }
         let out = unsafe { std::slice::from_raw_parts_mut(out_dq_cmd, nv) };
         match c.servo.step_joint_reference(
             c.scene.model(),
@@ -523,6 +547,102 @@ mod tests {
             assert!(dq_cmd.iter().all(|v| v.is_finite()));
 
             assert_eq!(unrust_remove_obstacle(ctx, token), UNRUST_OK);
+            unrust_context_destroy(ctx);
+        }
+    }
+
+    #[test]
+    fn c_abi_rejects_nan_zero_quat_and_non_positive_radius() {
+        let c_xml = CString::new(ARM_4DOF_URDF).unwrap();
+        let ctx = unrust_context_create_from_urdf_str(c_xml.as_ptr());
+        assert!(!ctx.is_null());
+
+        unsafe {
+            let nq = unrust_context_nq(ctx);
+            let nv = unrust_context_nv(ctx);
+            let mut token = 0u32;
+
+            for bad_r in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.1] {
+                assert_eq!(
+                    unrust_add_sphere_obstacle(ctx, 0.4, 0.0, 0.3, bad_r, &mut token),
+                    UNRUST_ERR_INVALID_ARG
+                );
+            }
+            assert_eq!(
+                unrust_add_sphere_obstacle(ctx, f64::NAN, 0.0, 0.3, 0.1, &mut token),
+                UNRUST_ERR_INVALID_ARG
+            );
+
+            assert_eq!(
+                unrust_add_sphere_obstacle(ctx, 0.4, 0.0, 0.3, 0.1, &mut token),
+                UNRUST_OK
+            );
+            assert_eq!(
+                unrust_update_obstacle_kinematics(ctx, token, 0.4, 0.0, 0.3, f64::NAN, 0.0, 0.0),
+                UNRUST_ERR_INVALID_ARG
+            );
+
+            let q_seed = [0.0_f64; 4];
+            let mut out_q = [0.0_f64; 4];
+            let zero_quat_pose = [0.3, 0.0, 0.3, 0.0, 0.0, 0.0, 0.0];
+            assert_eq!(
+                unrust_solve_ik_ee(
+                    ctx,
+                    zero_quat_pose.as_ptr(),
+                    q_seed.as_ptr(),
+                    nq,
+                    40,
+                    1e-4,
+                    out_q.as_mut_ptr()
+                ),
+                UNRUST_ERR_INVALID_ARG
+            );
+            let nan_pose = [f64::NAN, 0.0, 0.3, 0.0, 0.0, 0.0, 1.0];
+            assert_eq!(
+                unrust_solve_ik_ee(
+                    ctx,
+                    nan_pose.as_ptr(),
+                    q_seed.as_ptr(),
+                    nq,
+                    40,
+                    1e-4,
+                    out_q.as_mut_ptr()
+                ),
+                UNRUST_ERR_INVALID_ARG
+            );
+
+            let dq_zero = [0.0_f64; 4];
+            let mut dq_cmd = [0.0_f64; 4];
+            assert_eq!(
+                unrust_servo_step_joint_ref(
+                    ctx,
+                    q_seed.as_ptr(),
+                    dq_zero.as_ptr(),
+                    q_seed.as_ptr(),
+                    dq_zero.as_ptr(),
+                    nq,
+                    nv,
+                    f64::NAN,
+                    dq_cmd.as_mut_ptr()
+                ),
+                UNRUST_ERR_INVALID_ARG
+            );
+            let nan_dq = [f64::NAN, 0.0, 0.0, 0.0];
+            assert_eq!(
+                unrust_servo_step_joint_ref(
+                    ctx,
+                    q_seed.as_ptr(),
+                    dq_zero.as_ptr(),
+                    q_seed.as_ptr(),
+                    nan_dq.as_ptr(),
+                    nq,
+                    nv,
+                    3.0,
+                    dq_cmd.as_mut_ptr()
+                ),
+                UNRUST_ERR_INVALID_ARG
+            );
+
             unrust_context_destroy(ctx);
         }
     }

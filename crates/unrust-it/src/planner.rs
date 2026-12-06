@@ -11,8 +11,7 @@ use crate::collision::{
 use crate::control::{ControlError, ReactiveServoConfig, ReactiveServoController, ServoTarget};
 use crate::kinematics::{KinematicsError, TransformBuffer};
 use crate::robot::{
-    Configuration, JointType, MultiRobotModel, PlanningGroup, Robot, RobotError, TaskPose,
-    TaskSpacePoint,
+    Configuration, MultiRobotModel, PlanningGroup, Robot, RobotError, TaskPose, TaskSpacePoint,
 };
 use nalgebra::{DMatrix, DVector, Isometry3, Translation3, Vector3};
 use std::sync::Arc;
@@ -332,6 +331,8 @@ impl RrtPlanner {
                 };
                 q_rand[k] = lo + u * (hi - lo);
             }
+
+            model.normalize_configuration(&mut q_rand);
 
             // Extend tree_a one step toward q_rand
             let near_a = tree_a.nearest(model, &q_rand);
@@ -731,24 +732,37 @@ impl TwoStageApproachPlanner {
         targets: &[ApproachTarget],
     ) -> Result<TwoStagePlanResult, PlannerError> {
         model.validate_configuration(start.as_slice())?;
-        let dof = model.dof();
-        let active_mask = if let Some(grp) = group {
-            let mut mask = vec![false; dof];
+        let nq = model.nq();
+        let nv = model.nv();
+        let (active_q_mask, active_v_mask) = if let Some(grp) = group {
+            let mut qm = vec![false; nq];
             for &idx in &grp.q_indices {
-                if idx >= dof {
+                if idx >= nq {
                     return Err(PlannerError::InvalidConfiguration(RobotError::WrongDof {
-                        expected: dof,
+                        expected: nq,
                         actual: idx + 1,
                     }));
                 }
-                mask[idx] = true;
+                qm[idx] = true;
             }
-            Some(mask)
+            let mut vm = vec![false; nv];
+            for &idx in &grp.v_indices {
+                if idx >= nv {
+                    return Err(PlannerError::InvalidConfiguration(RobotError::WrongDof {
+                        expected: nv,
+                        actual: idx + 1,
+                    }));
+                }
+                vm[idx] = true;
+            }
+            (Some(qm), Some(vm))
         } else {
-            None
+            (None, None)
         };
-        let active_mask_ref = active_mask.as_deref();
-        let is_active = |k: usize| active_mask_ref.is_none_or(|m| m[k]);
+        let active_q_mask_ref = active_q_mask.as_deref();
+        let active_v_mask_ref = active_v_mask.as_deref();
+        let is_q_active = |k: usize| active_q_mask_ref.is_none_or(|m| m[k]);
+        let is_v_active = |k: usize| active_v_mask_ref.is_none_or(|m| m[k]);
 
         let mut ws = env.create_workspace(model);
         if !env.is_state_collision_free(model, start.as_slice(), GeometryTier::Convex, &mut ws)? {
@@ -782,7 +796,7 @@ impl TwoStageApproachPlanner {
                 env,
                 esdf,
                 start.as_slice(),
-                active_mask_ref,
+                active_q_mask_ref,
                 &pre_targets,
             )
             .map_err(|_| PlannerError::TargetUnreachable)?;
@@ -801,7 +815,7 @@ impl TwoStageApproachPlanner {
                     esdf,
                     start.as_slice(),
                     q_pre.as_slice(),
-                    active_mask_ref,
+                    active_q_mask_ref,
                 );
                 if Self::validate_path_convex(
                     model,
@@ -824,7 +838,7 @@ impl TwoStageApproachPlanner {
                     esdf,
                     start.as_slice(),
                     q_pre.as_slice(),
-                    active_mask_ref,
+                    active_q_mask_ref,
                 );
                 if Self::validate_path_convex(
                     model,
@@ -842,12 +856,13 @@ impl TwoStageApproachPlanner {
 
         // 3. Stage 2: Tight-margin GeometryTier::Convex CBF Refinement (q_pre -> final_pose)
         let mut q_curr = q_pre.0.clone();
-        let mut dq_curr = vec![0.0_f64; dof];
-        let mut dq_cmd = vec![0.0_f64; dof];
-        let mut q_cand = vec![0.0_f64; dof];
+        let mut dq_curr = vec![0.0_f64; nv];
+        let mut dq_cmd = vec![0.0_f64; nv];
+        let mut dq_scaled = vec![0.0_f64; nv];
+        let mut q_cand = vec![0.0_f64; nq];
 
         let mut servo_cfg = self.config.servo_config.clone();
-        if let Some(mask) = active_mask.clone() {
+        if let Some(mask) = active_v_mask.clone() {
             servo_cfg = servo_cfg.with_active_dof_mask(mask);
         }
         let mut servo = ReactiveServoController::new(model, env, servo_cfg);
@@ -902,19 +917,14 @@ impl TwoStageApproachPlanner {
 
             let mut accepted = false;
             for scale in [1.0, 0.5, 0.25, 0.125] {
-                for (k, lim) in model.dof_limits().iter().enumerate() {
-                    if !is_active(k) {
+                for k in 0..nv {
+                    dq_scaled[k] = dq_cmd[k] * scale;
+                }
+                model.integrate_velocity(&q_curr, &dq_scaled, dt, &mut q_cand);
+                for k in 0..nq {
+                    if !is_q_active(k) {
                         q_cand[k] = start.0[k];
-                        continue;
                     }
-                    let next_val = q_curr[k] + dq_cmd[k] * dt * scale;
-                    let joint = model.joint(model.actuated_joint(k));
-                    q_cand[k] = if matches!(joint.joint_type, JointType::Continuous { .. }) {
-                        (next_val + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
-                            - std::f64::consts::PI
-                    } else {
-                        lim.position.clamp(next_val)
-                    };
                 }
 
                 if env.is_segment_collision_free(
@@ -926,9 +936,7 @@ impl TwoStageApproachPlanner {
                     &mut ws,
                 )? {
                     q_curr.copy_from_slice(&q_cand);
-                    for k in 0..dof {
-                        dq_curr[k] = dq_cmd[k] * scale;
-                    }
+                    dq_curr.copy_from_slice(&dq_scaled);
                     Self::update_min_clearance(
                         model,
                         env,
@@ -961,7 +969,7 @@ impl TwoStageApproachPlanner {
         {
             let m = 6 * targets.len();
             let mut err_vec = DVector::<f64>::zeros(m);
-            let mut j_mat = DMatrix::<f64>::zeros(m, dof);
+            let mut j_mat = DMatrix::<f64>::zeros(m, nv);
             for _ in 0..15 {
                 if pos_err <= self.config.final_position_tolerance
                     && rot_err <= self.config.final_orientation_tolerance
@@ -980,10 +988,10 @@ impl TwoStageApproachPlanner {
                     err_vec[off + 3] = r_e.x;
                     err_vec[off + 4] = r_e.y;
                     err_vec[off + 5] = r_e.z;
-                    let mut sub_j = j_mat.view_mut((off, 0), (6, dof));
+                    let mut sub_j = j_mat.view_mut((off, 0), (6, nv));
                     model.geometric_jacobian(&buf, t.final_pose.frame, sub_j.as_view_mut())?;
-                    for col in 0..dof {
-                        if !is_active(col) {
+                    for col in 0..nv {
+                        if !is_v_active(col) {
                             for r in 0..6 {
                                 sub_j[(r, col)] = 0.0;
                             }
@@ -999,26 +1007,18 @@ impl TwoStageApproachPlanner {
                 let Some(chol) = gram.cholesky() else {
                     break;
                 };
-                let mut dq = j_mat.transpose() * chol.solve(&err_vec);
+                let mut dv = j_mat.transpose() * chol.solve(&err_vec);
                 let max_step = 0.02;
-                let dq_inf = dq.amax();
-                if dq_inf > max_step {
-                    dq *= max_step / dq_inf;
+                let dv_inf = dv.amax();
+                if dv_inf > max_step {
+                    dv *= max_step / dv_inf;
                 }
 
-                for (k, lim) in model.dof_limits().iter().enumerate() {
-                    if !is_active(k) {
+                model.integrate_velocity(&q_curr, dv.as_slice(), 1.0, &mut q_cand);
+                for k in 0..nq {
+                    if !is_q_active(k) {
                         q_cand[k] = start.0[k];
-                        continue;
                     }
-                    let next_val = q_curr[k] + dq[k];
-                    let joint = model.joint(model.actuated_joint(k));
-                    q_cand[k] = if matches!(joint.joint_type, JointType::Continuous { .. }) {
-                        (next_val + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
-                            - std::f64::consts::PI
-                    } else {
-                        lim.position.clamp(next_val)
-                    };
                 }
 
                 if env.is_state_collision_free(model, &q_cand, GeometryTier::Convex, &mut ws)?

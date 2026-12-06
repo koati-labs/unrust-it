@@ -677,20 +677,33 @@ pub fn evaluate_imported_trajectory_set(
     let mut frames = Vec::with_capacity(num_steps + 1);
     let mut path_configs = Vec::with_capacity(num_steps + 1);
 
+    let nv = workcell.model.nv();
     let mut q_cur = q_start.to_vec();
-    let mut dq_cur = vec![0.0_f64; total_dof];
-    let mut dq_cmd = vec![0.0_f64; total_dof];
+    let mut q_prev = q_cur.clone();
+    let mut dq_cur = vec![0.0_f64; nv];
+    let mut dq_cmd = vec![0.0_f64; nv];
     let mut q_ref = vec![0.0_f64; total_dof];
-    let mut dq_ref = vec![0.0_f64; total_dof];
+    let mut qdot_ref = vec![0.0_f64; total_dof];
+    let mut dq_ref = vec![0.0_f64; nv];
 
     for step in 0..=num_steps {
         let t = (step as f64) * eff_dt;
         for (arm_idx, arm) in workcell.arms.iter().enumerate() {
-            sample_arm_schedule(&schedules[arm_idx], t, &arm.handle.q_indices, &mut q_ref, &mut dq_ref);
+            sample_arm_schedule(
+                &schedules[arm_idx],
+                t,
+                &arm.handle.q_indices,
+                &mut q_ref,
+                &mut qdot_ref,
+            );
         }
+        workcell.model.normalize_configuration(&mut q_ref);
+        workcell
+            .model
+            .qdot_to_velocity(&q_ref, &qdot_ref, &mut dq_ref);
 
         if apply_cbf_filter && step > 0 {
-            if servo
+            servo
                 .step_joint_reference(
                     &workcell.model,
                     &workcell.env,
@@ -702,17 +715,12 @@ pub fn evaluate_imported_trajectory_set(
                     None,
                     &mut dq_cmd,
                 )
-                .is_ok()
-            {
-                for d in 0..total_dof {
-                    let v_max = limits[d].max_velocity;
-                    dq_cur[d] = dq_cmd[d].clamp(-v_max, v_max);
-                    q_cur[d] = limits[d].position.clamp(q_cur[d] + dq_cur[d] * eff_dt);
-                }
-            } else {
-                q_cur.copy_from_slice(&q_ref);
-                dq_cur.copy_from_slice(&dq_ref);
-            }
+                .map_err(|e| format!("QP-CBF filter failed at step {step}: {e}"))?;
+            dq_cur.copy_from_slice(&dq_cmd);
+            q_prev.copy_from_slice(&q_cur);
+            workcell
+                .model
+                .integrate_velocity(&q_prev, &dq_cur, eff_dt, &mut q_cur);
         } else {
             q_cur.copy_from_slice(&q_ref);
             dq_cur.copy_from_slice(&dq_ref);

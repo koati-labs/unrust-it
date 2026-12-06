@@ -555,6 +555,8 @@ pub struct PlanningGroup {
     pub joints: Vec<JointId>,
     /// Indices into the full system configuration vector `q`.
     pub q_indices: Vec<usize>,
+    /// Indices into the full system tangent velocity vector `v`.
+    pub v_indices: Vec<usize>,
     /// Links that move when this group's joints change.
     pub active_links: Vec<LinkId>,
     /// End-effector or tool frames controlled by this group.
@@ -562,10 +564,16 @@ pub struct PlanningGroup {
 }
 
 impl PlanningGroup {
-    /// Number of actuated degrees of freedom in this group.
+    /// Number of configuration coordinates (`q_indices.len()`) in this group.
     #[inline]
     pub fn dof(&self) -> usize {
         self.q_indices.len()
+    }
+
+    /// Number of tangent velocity DOFs (`v_indices.len()`) in this group.
+    #[inline]
+    pub fn nv(&self) -> usize {
+        self.v_indices.len()
     }
 
     /// Extracts this group's joint values from a full-system configuration `full_q`.
@@ -587,11 +595,21 @@ impl PlanningGroup {
     /// Forms a composite multi-arm `PlanningGroup` by taking the ordered union of `self` and `other`.
     pub fn union(&self, name: impl Into<String>, other: &Self) -> Self {
         let mut joints = self.joints.clone();
-        let mut q_indices = self.q_indices.clone();
-        for (&j, &q_idx) in other.joints.iter().zip(&other.q_indices) {
+        for &j in &other.joints {
             if !joints.contains(&j) {
                 joints.push(j);
+            }
+        }
+        let mut q_indices = self.q_indices.clone();
+        for &q_idx in &other.q_indices {
+            if !q_indices.contains(&q_idx) {
                 q_indices.push(q_idx);
+            }
+        }
+        let mut v_indices = self.v_indices.clone();
+        for &v_idx in &other.v_indices {
+            if !v_indices.contains(&v_idx) {
+                v_indices.push(v_idx);
             }
         }
         let mut active_links = self.active_links.clone();
@@ -610,6 +628,7 @@ impl PlanningGroup {
             name: name.into(),
             joints,
             q_indices,
+            v_indices,
             active_links,
             end_effectors,
         }
@@ -983,8 +1002,12 @@ impl MultiRobotModel {
         Ok(frame_id)
     }
 
-    /// Registers a named [`PlanningGroup`] (e.g. a single arm or dual-arm subgroup).
+    /// Registers (or replaces by name) a named [`PlanningGroup`] (e.g. a single arm or dual-arm subgroup).
     pub fn add_planning_group(&mut self, group: PlanningGroup) -> usize {
+        if let Some(idx) = self.groups.iter().position(|g| g.name == group.name) {
+            self.groups[idx] = group;
+            return idx;
+        }
         let idx = self.groups.len();
         self.groups.push(group);
         idx
@@ -1005,6 +1028,7 @@ impl MultiRobotModel {
         let mut parent_link = None;
         let mut joints = Vec::with_capacity(segments.len());
         let mut q_indices = Vec::with_capacity(segments.len());
+        let mut v_indices = Vec::with_capacity(segments.len());
         let mut active_links = Vec::with_capacity(segments.len());
 
         for (i, &(axis, translation, limit, radius)) in segments.iter().enumerate() {
@@ -1025,7 +1049,17 @@ impl MultiRobotModel {
             )?;
             parent_link = Some(link_id);
             joints.push(joint_id);
-            q_indices.push(self.joint(joint_id).q_index.unwrap());
+            let j_spec = self.joint(joint_id);
+            if let Some(q0) = j_spec.q_index {
+                for off in 0..j_spec.joint_type.nq() {
+                    q_indices.push(q0 + off);
+                }
+            }
+            if let Some(v0) = j_spec.v_index {
+                for off in 0..j_spec.joint_type.nv() {
+                    v_indices.push(v0 + off);
+                }
+            }
             active_links.push(link_id);
         }
 
@@ -1040,6 +1074,7 @@ impl MultiRobotModel {
             name: arm_name,
             joints,
             q_indices,
+            v_indices,
             active_links,
             end_effectors: vec![ee_frame],
         };
@@ -1432,6 +1467,149 @@ impl MultiRobotModel {
                     out_v[vi + 3] = rot_err.x;
                     out_v[vi + 4] = rot_err.y;
                     out_v[vi + 5] = rot_err.z;
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation mapping from coordinate time-derivative `qdot` (`nq`) at configuration `q`
+    /// (`nq`) into the tangent velocity vector `out_v` (`nv`).
+    pub fn qdot_to_velocity(&self, q: &[f64], qdot: &[f64], out_v: &mut [f64]) {
+        debug_assert_eq!(q.len(), self.nq());
+        debug_assert_eq!(qdot.len(), self.nq());
+        debug_assert_eq!(out_v.len(), self.nv());
+
+        for joint in &self.joints {
+            let (Some(qi), Some(vi)) = (joint.q_index, joint.v_index) else {
+                continue;
+            };
+            match joint.joint_type {
+                JointType::Fixed => {}
+                JointType::Revolute { .. }
+                | JointType::Continuous { .. }
+                | JointType::Prismatic { .. } => {
+                    out_v[vi] = qdot[qi];
+                }
+                JointType::Planar { drive } => match drive {
+                    PlanarDrive::Holonomic => {
+                        out_v[vi] = qdot[qi];
+                        out_v[vi + 1] = qdot[qi + 1];
+                        out_v[vi + 2] = qdot[qi + 2];
+                    }
+                    PlanarDrive::DiffDrive | PlanarDrive::Ackermann { .. } => {
+                        let (sy, cy) = q[qi + 2].sin_cos();
+                        out_v[vi] = qdot[qi] * cy + qdot[qi + 1] * sy;
+                        out_v[vi + 1] = qdot[qi + 2];
+                    }
+                },
+                JointType::Floating => {
+                    out_v[vi] = qdot[qi];
+                    out_v[vi + 1] = qdot[qi + 1];
+                    out_v[vi + 2] = qdot[qi + 2];
+                    let q_raw = Quaternion::new(q[qi + 6], q[qi + 3], q[qi + 4], q[qi + 5]);
+                    let n2 = q_raw.norm_squared();
+                    let q_inv = if n2 > 1e-18 && n2.is_finite() {
+                        q_raw.conjugate() / n2
+                    } else {
+                        Quaternion::new(1.0, 0.0, 0.0, 0.0)
+                    };
+                    let qdot_quat = Quaternion::new(
+                        qdot[qi + 6],
+                        qdot[qi + 3],
+                        qdot[qi + 4],
+                        qdot[qi + 5],
+                    );
+                    let omega = (qdot_quat * q_inv) * 2.0;
+                    out_v[vi + 3] = omega.i;
+                    out_v[vi + 4] = omega.j;
+                    out_v[vi + 5] = omega.k;
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation in-place manifold canonicalization: wraps `Continuous` / `Planar` yaw
+    /// coordinates to $[-\pi, \pi]$ and re-normalizes `Floating` unit quaternions.
+    pub fn normalize_configuration(&self, q: &mut [f64]) {
+        debug_assert_eq!(q.len(), self.nq());
+        for joint in &self.joints {
+            let Some(qi) = joint.q_index else {
+                continue;
+            };
+            match joint.joint_type {
+                JointType::Continuous { .. } => {
+                    q[qi] = (q[qi] + PI).rem_euclid(TAU) - PI;
+                }
+                JointType::Planar { .. } => {
+                    q[qi + 2] = (q[qi + 2] + PI).rem_euclid(TAU) - PI;
+                }
+                JointType::Floating => {
+                    let n2 = q[qi + 3] * q[qi + 3]
+                        + q[qi + 4] * q[qi + 4]
+                        + q[qi + 5] * q[qi + 5]
+                        + q[qi + 6] * q[qi + 6];
+                    if n2 > 1e-12 && n2.is_finite() {
+                        let inv = 1.0 / n2.sqrt();
+                        q[qi + 3] *= inv;
+                        q[qi + 4] *= inv;
+                        q[qi + 5] *= inv;
+                        q[qi + 6] *= inv;
+                    } else {
+                        q[qi + 3] = 0.0;
+                        q[qi + 4] = 0.0;
+                        q[qi + 5] = 0.0;
+                        q[qi + 6] = 1.0;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Unwraps consecutive $SO(2)$ angles (shortest-arc continuity across $\pm\pi$) and aligns
+    /// antipodal `Floating` quaternions along a waypoint sequence prior to spline fitting.
+    pub fn unwrap_continuous_path(&self, waypoints: &mut [Configuration]) {
+        if waypoints.is_empty() {
+            return;
+        }
+        let nq = self.nq();
+        self.normalize_configuration(&mut waypoints[0].0[..nq]);
+        for i in 1..waypoints.len() {
+            for q_idx in 0..nq {
+                if self.is_q_continuous_angle(q_idx) {
+                    let prev = waypoints[i - 1].0[q_idx];
+                    let curr = waypoints[i].0[q_idx];
+                    waypoints[i].0[q_idx] = prev + self.dof_signed_diff(q_idx, prev, curr);
+                }
+            }
+            for joint in &self.joints {
+                if matches!(joint.joint_type, JointType::Floating) {
+                    if let Some(qi) = joint.q_index {
+                        let n2 = waypoints[i].0[qi + 3].powi(2)
+                            + waypoints[i].0[qi + 4].powi(2)
+                            + waypoints[i].0[qi + 5].powi(2)
+                            + waypoints[i].0[qi + 6].powi(2);
+                        if n2 > 1e-12 && n2.is_finite() {
+                            let inv = 1.0 / n2.sqrt();
+                            for off in 3..7 {
+                                waypoints[i].0[qi + off] *= inv;
+                            }
+                        } else {
+                            waypoints[i].0[qi + 3] = 0.0;
+                            waypoints[i].0[qi + 4] = 0.0;
+                            waypoints[i].0[qi + 5] = 0.0;
+                            waypoints[i].0[qi + 6] = 1.0;
+                        }
+                        let dot = waypoints[i - 1].0[qi + 3] * waypoints[i].0[qi + 3]
+                            + waypoints[i - 1].0[qi + 4] * waypoints[i].0[qi + 4]
+                            + waypoints[i - 1].0[qi + 5] * waypoints[i].0[qi + 5]
+                            + waypoints[i - 1].0[qi + 6] * waypoints[i].0[qi + 6];
+                        if dot < 0.0 {
+                            for off in 3..7 {
+                                waypoints[i].0[qi + off] = -waypoints[i].0[qi + off];
+                            }
+                        }
+                    }
                 }
             }
         }

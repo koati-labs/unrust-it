@@ -5,7 +5,7 @@ use crate::calibration::MountedSensor;
 use crate::error::PerceptionError;
 use crate::observation::{DepthF32, DepthU16};
 use nalgebra::{Isometry3, Point3};
-use unrust_it::{CollisionEnvironment, LinkId, MultiRobotModel, RobotError, TransformBuffer};
+use unrust_it::{CollisionEnvironment, JointType, LinkId, MultiRobotModel, RobotError, TransformBuffer};
 use wide::{CmpGe, CmpLe, f32x8};
 
 /// Per-point classification emitted by [`RobotSelfFilter`].
@@ -171,10 +171,10 @@ impl RobotSelfFilter {
         q: &[f64],
         dq: &[f64],
     ) -> Result<(), PerceptionError> {
-        let dof = model.dof();
-        if dq.len() != dof {
+        let nv = model.nv();
+        if dq.len() != nv {
             return Err(PerceptionError::Robot(RobotError::WrongDof {
-                expected: dof,
+                expected: nv,
                 actual: dq.len(),
             }));
         }
@@ -206,9 +206,42 @@ impl RobotSelfFilter {
         };
 
         let link_pad = |lid: LinkId| -> f32 {
+            let extra_reach = env
+                .link_geometry(lid)
+                .map_or(0.0, |g| (g.max_extent_from_origin() - model.link(lid).bounding_radius).max(0.0));
             let mut motion_disp = 0.0_f64;
-            for (k, &dqk) in dq.iter().enumerate() {
-                motion_disp += model.lever_arm_bound(lid, k) * dqk.abs() * dt_jit;
+            for (v_idx, &dq_v) in dq.iter().enumerate() {
+                if !model.is_v_ancestor_of_link(lid, v_idx) {
+                    continue;
+                }
+                let joint = model.joint(model.v_joint(v_idx));
+                let v_off = model.v_local_offset(v_idx);
+                let Some(qi) = joint.q_index else { continue };
+                let lever = match joint.joint_type {
+                    JointType::Revolute { .. } | JointType::Continuous { .. } => {
+                        model.lever_arm_bound(lid, qi) + extra_reach
+                    }
+                    JointType::Prismatic { .. } => model.lever_arm_bound(lid, qi),
+                    JointType::Planar { .. } => {
+                        let q_map = match joint.joint_type {
+                            JointType::Planar {
+                                drive: unrust_it::PlanarDrive::Holonomic,
+                            } => qi + v_off,
+                            _ => qi + if v_off == 0 { 0 } else { 2 },
+                        };
+                        let is_yaw = q_map == qi + 2;
+                        model.lever_arm_bound(lid, q_map) + if is_yaw { extra_reach } else { 0.0 }
+                    }
+                    JointType::Floating => {
+                        if v_off < 3 {
+                            model.lever_arm_bound(lid, qi + v_off)
+                        } else {
+                            0.5 * model.lever_arm_bound(lid, qi + 3) + extra_reach
+                        }
+                    }
+                    JointType::Fixed => 0.0,
+                };
+                motion_disp += lever * dq_v.abs() * dt_jit;
             }
             calib + (motion_disp as f32)
         };
@@ -432,8 +465,8 @@ impl RobotSelfFilter {
             ));
         }
 
-        let stride_x = (depth.width / lut.width.max(1)).max(1);
-        let stride_y = (depth.height / lut.height.max(1)).max(1);
+        let stride_x = lut.stride.max(1);
+        let stride_y = lut.stride.max(1);
         let scale = depth.depth_scale;
         let (r00, r01, r02, tx, r10, r11, r12, ty, r20, r21, r22, tz) =
             isometry_to_f32_affine(sensor_world_pose);
@@ -520,8 +553,8 @@ impl RobotSelfFilter {
             ));
         }
 
-        let stride_x = (depth.width / lut.width.max(1)).max(1);
-        let stride_y = (depth.height / lut.height.max(1)).max(1);
+        let stride_x = lut.stride.max(1);
+        let stride_y = lut.stride.max(1);
         let (r00, r01, r02, tx, r10, r11, r12, ty, r20, r21, r22, tz) =
             isometry_to_f32_affine(sensor_world_pose);
 
@@ -621,4 +654,75 @@ fn isometry_to_f32_affine(
         m[(2, 2)] as f32,
         t.z as f32,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibration::{
+        CalibrationBundle, SensorCalibration, SensorMount, SensorPoseSpec,
+    };
+    use crate::intrinsics::{CameraIntrinsics, CameraModel, SensorIntrinsics};
+
+    #[test]
+    fn non_divisor_camera_stride_samples_exact_strided_pixels() {
+        let mut model = MultiRobotModel::new();
+        let cam = CameraIntrinsics {
+            width: 640,
+            height: 480,
+            fx: 500.0,
+            fy: 500.0,
+            cx: 320.0,
+            cy: 240.0,
+            depth_scale: 0.001,
+            min_range_m: 0.1,
+            max_range_m: 5.0,
+            depth_noise_std_m: 0.002,
+            model: CameraModel::Pinhole,
+        };
+        let mut bundle = CalibrationBundle::new("cam");
+        bundle.sensors.push(SensorCalibration {
+            id: "cam0".into(),
+            label: "cam0".into(),
+            frame_name: "cam0_frame".into(),
+            dt_offset_s: 0.0,
+            mount: SensorMount::EyeToHand { parent_frame: None },
+            extrinsics: SensorPoseSpec::IDENTITY,
+            intrinsics: SensorIntrinsics::Camera(cam),
+        });
+        let rig = bundle.mount_into_model_with_camera_stride(&mut model, 3).unwrap();
+        let sensor = rig.sensor("cam0").unwrap();
+        let lut = sensor.ray_lut.as_ref().unwrap();
+        assert_eq!(lut.width, 214);
+        assert_eq!(lut.stride, 3);
+
+        // Set only strided pixels (row*3, col*3) to 1.0 m and all other pixels to 3.0 m.
+        // Old integer division (640 / 214 = 2) would read the 3.0 m decoy pixels!
+        let mut data = vec![3000_u16; 640 * 480];
+        for r in 0..lut.height {
+            for c in 0..lut.width {
+                data[(r * 3) * 640 + (c * 3)] = 1000;
+            }
+        }
+        let depth = DepthU16 {
+            width: 640,
+            height: 480,
+            depth_scale: 0.001,
+            data: &data,
+        };
+        let env = CollisionEnvironment::new();
+        let mut filter = RobotSelfFilter::new(&model, &env, SelfFilterConfig::default(), lut.len);
+        let mut out = FilteredCloudSoA::with_capacity(lut.len);
+        filter
+            .ingest_depth_u16(sensor, &Isometry3::identity(), &depth, 0.1, 5.0, &mut out)
+            .unwrap();
+        for i in 0..lut.len {
+            assert_eq!(out.tags[i], PointTag::ObstacleHit);
+            assert!(
+                (out.z[i] - 1.0).abs() < 1e-4,
+                "pixel {i} read wrong stride depth z={}",
+                out.z[i]
+            );
+        }
+    }
 }
