@@ -1,6 +1,8 @@
 //! Robot descriptions, multi-arm kinematic forests, and strongly typed configuration spaces.
 
-use nalgebra::{DVector, Isometry3, Point3, UnitVector3, Vector3};
+use nalgebra::{
+    DVector, Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, UnitVector3, Vector3,
+};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 use thiserror::Error;
@@ -289,30 +291,75 @@ pub enum RobotError {
     InvalidTopology(String),
 }
 
+/// Drive kinematic model for a planar $SE(2)$ mobile base joint (`q = [x, y, yaw]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlanarDrive {
+    /// Omnidirectional base: `nq = 3` (`[x, y, yaw]`), `nv = 3` (`[vx, vy, omega]`).
+    Holonomic,
+    /// Differential-drive base: `nq = 3` (`[x, y, yaw]`), `nv = 2` (`[v_forward, omega]`).
+    DiffDrive,
+    /// Ackermann bicycle-model base: `nq = 3` (`[x, y, yaw]`), `nv = 2` (`[v_forward, omega]`)
+    /// with steering curvature bounded by `|omega| <= |v_forward| * tan(max_steer_rad) / wheelbase`.
+    Ackermann {
+        /// Distance between front and rear axles (meters).
+        wheelbase: f64,
+        /// Maximum front-wheel steering angle (radians).
+        max_steer_rad: f64,
+    },
+}
+
 /// Articulation type of a joint connecting a parent link to a child link.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum JointType {
-    /// Rigid weld (0 DOF).
+    /// Rigid weld (`nq = 0`, `nv = 0`).
     Fixed,
-    /// Bounded 1-DOF rotation about `axis` in the joint frame.
+    /// Bounded 1-DOF rotation about `axis` in the joint frame (`nq = 1`, `nv = 1`).
     Revolute { axis: UnitVector3<f64> },
-    /// Unbounded $SO(2)$ 1-DOF rotation about `axis` with $-\pi \equiv \pi$ wrap-around.
+    /// Unbounded $SO(2)$ 1-DOF rotation about `axis` with $-\pi \equiv \pi$ wrap-around (`nq = 1`, `nv = 1`).
     Continuous { axis: UnitVector3<f64> },
-    /// Bounded 1-DOF translation along `axis` in the joint frame.
+    /// Bounded 1-DOF translation along `axis` in the joint frame (`nq = 1`, `nv = 1`).
     Prismatic { axis: UnitVector3<f64> },
+    /// Planar $SE(2)$ mobile base in the joint's XY plane (`nq = 3`: `[x, y, yaw]`, `nv = 3` or `2`).
+    Planar { drive: PlanarDrive },
+    /// Free-floating $SE(3)$ 6-DOF joint (`nq = 7`: `[x, y, z, qx, qy, qz, qw]`, `nv = 6`: `[vx, vy, vz, wx, wy, wz]`).
+    Floating,
 }
 
 impl JointType {
-    /// Number of configuration degrees of freedom contributed by this joint.
+    /// Number of configuration coordinates (`nq`) contributed by this joint.
     #[inline]
-    pub const fn dof(&self) -> usize {
+    pub const fn nq(&self) -> usize {
         match self {
             Self::Fixed => 0,
             Self::Revolute { .. } | Self::Continuous { .. } | Self::Prismatic { .. } => 1,
+            Self::Planar { .. } => 3,
+            Self::Floating => 7,
         }
     }
 
-    /// Evaluates the local joint transform $T_{\text{joint}}(q_i)$.
+    /// Number of velocity/tangent degrees of freedom (`nv`) contributed by this joint.
+    #[inline]
+    pub const fn nv(&self) -> usize {
+        match self {
+            Self::Fixed => 0,
+            Self::Revolute { .. } | Self::Continuous { .. } | Self::Prismatic { .. } => 1,
+            Self::Planar {
+                drive: PlanarDrive::Holonomic,
+            } => 3,
+            Self::Planar {
+                drive: PlanarDrive::DiffDrive | PlanarDrive::Ackermann { .. },
+            } => 2,
+            Self::Floating => 6,
+        }
+    }
+
+    /// Number of configuration degrees of freedom contributed by this joint (alias for [`Self::nq`]).
+    #[inline]
+    pub const fn dof(&self) -> usize {
+        self.nq()
+    }
+
+    /// Evaluates the local joint transform $T_{\text{joint}}(q_i)$ for 1-DOF or fixed joints.
     #[inline]
     pub fn local_transform(&self, q_val: f64) -> Isometry3<f64> {
         match self {
@@ -320,19 +367,55 @@ impl JointType {
             Self::Revolute { axis } | Self::Continuous { axis } => {
                 Isometry3::rotation(axis.into_inner() * q_val)
             }
-            Self::Prismatic { axis } => Isometry3::translation(
-                axis.x * q_val,
-                axis.y * q_val,
-                axis.z * q_val,
-            ),
+            Self::Prismatic { axis } => {
+                Isometry3::translation(axis.x * q_val, axis.y * q_val, axis.z * q_val)
+            }
+            Self::Planar { .. } => Isometry3::identity(),
+            Self::Floating => Isometry3::identity(),
         }
     }
 
-    /// Returns the local joint axis vector if actuated.
+    /// Evaluates the local joint transform $T_{\text{joint}}(q_{\text{slice}})$ for any joint type.
+    #[inline]
+    pub fn local_transform_slice(&self, q_slice: &[f64]) -> Isometry3<f64> {
+        match self {
+            Self::Fixed => Isometry3::identity(),
+            Self::Revolute { axis } | Self::Continuous { axis } => {
+                Isometry3::rotation(axis.into_inner() * q_slice[0])
+            }
+            Self::Prismatic { axis } => {
+                let d = q_slice[0];
+                Isometry3::translation(axis.x * d, axis.y * d, axis.z * d)
+            }
+            Self::Planar { .. } => {
+                let x = q_slice[0];
+                let y = q_slice[1];
+                let yaw = q_slice[2];
+                Isometry3::from_parts(
+                    Translation3::new(x, y, 0.0),
+                    UnitQuaternion::from_axis_angle(&Vector3::z_axis(), yaw),
+                )
+            }
+            Self::Floating => {
+                let x = q_slice[0];
+                let y = q_slice[1];
+                let z = q_slice[2];
+                let q = Quaternion::new(q_slice[6], q_slice[3], q_slice[4], q_slice[5]);
+                let rot = if q.norm_squared() > 1e-24 {
+                    UnitQuaternion::new_normalize(q)
+                } else {
+                    UnitQuaternion::identity()
+                };
+                Isometry3::from_parts(Translation3::new(x, y, z), rot)
+            }
+        }
+    }
+
+    /// Returns the local joint axis vector if this is a 1-DOF joint.
     #[inline]
     pub fn local_axis(&self) -> Option<UnitVector3<f64>> {
         match *self {
-            Self::Fixed => None,
+            Self::Fixed | Self::Planar { .. } | Self::Floating => None,
             Self::Revolute { axis } | Self::Continuous { axis } | Self::Prismatic { axis } => {
                 Some(axis)
             }
@@ -357,8 +440,10 @@ pub struct JointSpec {
     pub origin_transform: Isometry3<f64>,
     /// Joint articulation type.
     pub joint_type: JointType,
-    /// Index into the global configuration vector `q` (`None` if `JointType::Fixed`).
+    /// Starting index into the global configuration vector `q` (`None` if `JointType::Fixed`).
     pub q_index: Option<usize>,
+    /// Starting index into the global tangent velocity vector `v` (`None` if `JointType::Fixed`).
+    pub v_index: Option<usize>,
     /// Kinodynamic bounds (`None` if `JointType::Fixed`).
     pub limits: Option<KinodynamicLimits>,
 }
@@ -542,16 +627,27 @@ pub struct MultiRobotModel {
     links: Vec<LinkSpec>,
     joints: Vec<JointSpec>,
     frame_graph: FrameGraph,
-    /// Actuated joint IDs in order of `q_index` (`0..dof`).
+    /// Actuated joint IDs in order of `q_index` (`0..nq`). Multi-DOF joints repeat their `JointId`.
     actuated_joints: Vec<JointId>,
-    /// Per-DOF kinodynamic limits in order of `q_index` (`0..dof`).
+    /// Local coordinate offset within the owning joint for each `q_idx` (`0..nq`).
+    q_local_offsets: Vec<usize>,
+    /// Actuated joint IDs in order of `v_index` (`0..nv`).
+    v_joints: Vec<JointId>,
+    /// Local tangent velocity offset within the owning joint for each `v_idx` (`0..nv`).
+    v_local_offsets: Vec<usize>,
+    /// Per-configuration-coordinate kinodynamic limits in order of `q_index` (`0..nq`).
     dof_limits: Vec<KinodynamicLimits>,
-    /// Named planning groups (e.g. individual arms, dual-arm composites).
+    /// Per-velocity-DOF kinodynamic limits in order of `v_index` (`0..nv`).
+    v_limits: Vec<KinodynamicLimits>,
+    /// Named planning groups (e.g. individual arms, dual-arm composites, mobile manipulators).
     groups: Vec<PlanningGroup>,
-    /// Flattened `num_links * dof` boolean table: `is_ancestor_dof[link * dof + q_idx]`
-    /// is `true` iff actuated DOF `q_idx` is on the kinematic path from World to `link`.
+    /// Flattened `num_links * nq` boolean table: `ancestor_dof_mask[link * nq + q_idx]`
+    /// is `true` iff configuration coordinate `q_idx` is on the kinematic path from World to `link`.
     ancestor_dof_mask: Vec<bool>,
-    /// Flattened `num_links * dof` upper-bound lever arms $L_{i,k}$ (meters/rad or meters/m)
+    /// Flattened `num_links * nv` boolean table: `ancestor_v_mask[link * nv + v_idx]`
+    /// is `true` iff velocity DOF `v_idx` is on the kinematic path from World to `link`.
+    ancestor_v_mask: Vec<bool>,
+    /// Flattened `num_links * nq` upper-bound lever arms $L_{i,k}$ (meters/rad or meters/m)
     /// for C-space Lipschitz continuous collision detection.
     lever_arm_bounds: Vec<f64>,
 }
@@ -570,17 +666,34 @@ impl MultiRobotModel {
             joints: Vec::new(),
             frame_graph: FrameGraph::new(),
             actuated_joints: Vec::new(),
+            q_local_offsets: Vec::new(),
+            v_joints: Vec::new(),
+            v_local_offsets: Vec::new(),
             dof_limits: Vec::new(),
+            v_limits: Vec::new(),
             groups: Vec::new(),
             ancestor_dof_mask: Vec::new(),
+            ancestor_v_mask: Vec::new(),
             lever_arm_bounds: Vec::new(),
         }
     }
 
-    /// Total number of actuated degrees of freedom across all robots in the model.
+    /// Total number of configuration coordinates `nq` across all robots in the model.
+    #[inline]
+    pub fn nq(&self) -> usize {
+        self.actuated_joints.len()
+    }
+
+    /// Total number of velocity/tangent degrees of freedom `nv` across all robots in the model.
+    #[inline]
+    pub fn nv(&self) -> usize {
+        self.v_joints.len()
+    }
+
+    /// Total number of actuated configuration coordinates (alias for [`Self::nq`]).
     #[inline]
     pub fn dof(&self) -> usize {
-        self.actuated_joints.len()
+        self.nq()
     }
 
     /// Total number of rigid links across all robots in the model.
@@ -625,16 +738,58 @@ impl MultiRobotModel {
         &self.frame_graph
     }
 
-    /// Returns the per-DOF kinodynamic limits slice (length = `self.dof()`).
+    /// Returns the per-configuration-coordinate kinodynamic limits slice (length = `self.nq()`).
     #[inline]
     pub fn dof_limits(&self) -> &[KinodynamicLimits] {
         &self.dof_limits
+    }
+
+    /// Returns the per-velocity-DOF kinodynamic limits slice (length = `self.nv()`).
+    #[inline]
+    pub fn v_limits(&self) -> &[KinodynamicLimits] {
+        &self.v_limits
     }
 
     /// Returns the actuated joint ID for configuration index `q_idx`.
     #[inline]
     pub fn actuated_joint(&self, q_idx: usize) -> JointId {
         self.actuated_joints[q_idx]
+    }
+
+    /// Returns the local coordinate offset within the owning joint for configuration index `q_idx`.
+    #[inline]
+    pub fn q_local_offset(&self, q_idx: usize) -> usize {
+        self.q_local_offsets[q_idx]
+    }
+
+    /// Returns the actuated joint ID for velocity DOF index `v_idx`.
+    #[inline]
+    pub fn v_joint(&self, v_idx: usize) -> JointId {
+        self.v_joints[v_idx]
+    }
+
+    /// Returns the local tangent velocity offset within the owning joint for velocity DOF `v_idx`.
+    #[inline]
+    pub fn v_local_offset(&self, v_idx: usize) -> usize {
+        self.v_local_offsets[v_idx]
+    }
+
+    /// Returns `true` if velocity DOF `v_idx` is a kinematic ancestor of `link`.
+    #[inline]
+    pub fn is_v_ancestor_of_link(&self, link: LinkId, v_idx: usize) -> bool {
+        self.ancestor_v_mask[link.index() * self.nv() + v_idx]
+    }
+
+    /// Returns `true` if configuration coordinate `q_idx` is a continuous $SO(2)$ angle
+    /// (either a `Continuous` joint or the yaw coordinate of a `Planar` joint).
+    #[inline]
+    pub fn is_q_continuous_angle(&self, q_idx: usize) -> bool {
+        let joint = &self.joints[self.actuated_joints[q_idx].index()];
+        match joint.joint_type {
+            JointType::Continuous { .. } => true,
+            JointType::Planar { .. } => self.q_local_offsets[q_idx] == 2,
+            _ => false,
+        }
     }
 
     /// Returns all registered planning groups.
@@ -707,19 +862,65 @@ impl MultiRobotModel {
         let joint_id = JointId(self.joints.len() as u16);
         let frame_id = FrameId(self.frame_graph.nodes.len() as u16);
 
-        let q_index = if joint_type.dof() > 0 {
-            let idx = self.actuated_joints.len();
-            self.actuated_joints.push(joint_id);
-            let lim = limits.unwrap_or_else(|| {
+        let nq_j = joint_type.nq();
+        let nv_j = joint_type.nv();
+        let (q_index, v_index) = if nq_j > 0 {
+            let q_start = self.actuated_joints.len();
+            let v_start = self.v_joints.len();
+            let base_lim = limits.unwrap_or_else(|| {
                 KinodynamicLimits::from_position(match joint_type {
                     JointType::Continuous { .. } => JointLimit::unbounded(),
+                    JointType::Planar { .. } | JointType::Floating => JointLimit::new(-10.0, 10.0),
                     _ => JointLimit::new(-PI, PI),
                 })
             });
-            self.dof_limits.push(lim);
-            Some(idx)
+
+            for offset in 0..nq_j {
+                self.actuated_joints.push(joint_id);
+                self.q_local_offsets.push(offset);
+                let coord_lim = match joint_type {
+                    JointType::Planar { .. } if offset == 2 => {
+                        KinodynamicLimits::new(
+                            JointLimit::unbounded(),
+                            base_lim.max_velocity,
+                            base_lim.max_acceleration,
+                            base_lim.max_jerk,
+                            base_lim.max_effort,
+                        )
+                    }
+                    JointType::Floating if offset >= 3 => {
+                        KinodynamicLimits::new(
+                            JointLimit::new(-1.0 - 1e-6, 1.0 + 1e-6),
+                            base_lim.max_velocity,
+                            base_lim.max_acceleration,
+                            base_lim.max_jerk,
+                            base_lim.max_effort,
+                        )
+                    }
+                    _ => base_lim,
+                };
+                self.dof_limits.push(coord_lim);
+            }
+
+            for v_off in 0..nv_j {
+                self.v_joints.push(joint_id);
+                self.v_local_offsets.push(v_off);
+                let vel_lim = match joint_type {
+                    JointType::Planar { .. } | JointType::Floating => KinodynamicLimits::new(
+                        JointLimit::unbounded(),
+                        base_lim.max_velocity,
+                        base_lim.max_acceleration,
+                        base_lim.max_jerk,
+                        base_lim.max_effort,
+                    ),
+                    _ => base_lim,
+                };
+                self.v_limits.push(vel_lim);
+            }
+
+            (Some(q_start), Some(v_start))
         } else {
-            None
+            (None, None)
         };
 
         let link_name_str = link_name.into();
@@ -740,6 +941,7 @@ impl MultiRobotModel {
             origin_transform,
             joint_type,
             q_index,
+            v_index,
             limits,
         });
 
@@ -845,12 +1047,44 @@ impl MultiRobotModel {
         Ok(group)
     }
 
-    /// Recomputes the ancestor mask and conservative Lipschitz lever-arm matrix $L_{i,k}$.
+    /// Convenience helper to add a planar mobile base (`Holonomic`, `DiffDrive`, or `Ackermann`)
+    /// anchored to `FrameId::WORLD` with XY workspace limits `xy_limit` and velocity limits `vel_limit`.
+    ///
+    /// Returns `(chassis_link_id, base_joint_id, chassis_frame_id)` so a manipulator arm can be
+    /// mounted onto `chassis_link_id` via `parent_link = Some(chassis_link_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_mobile_base(
+        &mut self,
+        robot: RobotId,
+        base_name: impl Into<String>,
+        origin_pose: Isometry3<f64>,
+        drive: PlanarDrive,
+        xy_limit: JointLimit,
+        max_velocity: f64,
+        chassis_radius: f64,
+    ) -> Result<(LinkId, JointId, FrameId), RobotError> {
+        let base_name = base_name.into();
+        let lim = KinodynamicLimits::new(xy_limit, max_velocity, max_velocity * 3.0, 30.0, 200.0);
+        self.add_link_and_joint(
+            robot,
+            format!("{base_name}_chassis"),
+            format!("{base_name}_planar_joint"),
+            None,
+            origin_pose,
+            JointType::Planar { drive },
+            Some(lim),
+            chassis_radius,
+        )
+    }
+
+    /// Recomputes the ancestor masks (`nq` and `nv`) and conservative Lipschitz lever-arm matrix $L_{i,k}$.
     fn rebuild_kinematic_tables(&mut self) {
         let num_links = self.links.len();
-        let dof = self.dof();
-        self.ancestor_dof_mask = vec![false; num_links * dof];
-        self.lever_arm_bounds = vec![0.0; num_links * dof];
+        let nq = self.nq();
+        let nv = self.nv();
+        self.ancestor_dof_mask = vec![false; num_links * nq];
+        self.ancestor_v_mask = vec![false; num_links * nv];
+        self.lever_arm_bounds = vec![0.0; num_links * nq];
 
         // Accumulate maximum link-to-child offset distances along the kinematic tree
         for link_idx in 0..num_links {
@@ -862,16 +1096,42 @@ impl MultiRobotModel {
                 let curr_link = &self.links[curr_link_id.index()];
                 let joint = &self.joints[curr_link.parent_joint.index()];
 
-                if let Some(q_idx) = joint.q_index {
-                    self.ancestor_dof_mask[link_idx * dof + q_idx] = true;
-                    let lever = match joint.joint_type {
-                        JointType::Fixed => 0.0,
-                        JointType::Prismatic { .. } => 1.0,
-                        JointType::Revolute { .. } | JointType::Continuous { .. } => {
-                            accumulated_length.max(1e-3)
-                        }
-                    };
-                    self.lever_arm_bounds[link_idx * dof + q_idx] = lever;
+                if let Some(q_start) = joint.q_index {
+                    let j_nq = joint.joint_type.nq();
+                    for off in 0..j_nq {
+                        let q_idx = q_start + off;
+                        self.ancestor_dof_mask[link_idx * nq + q_idx] = true;
+                        let lever = match joint.joint_type {
+                            JointType::Fixed => 0.0,
+                            JointType::Prismatic { .. } => 1.0,
+                            JointType::Revolute { .. } | JointType::Continuous { .. } => {
+                                accumulated_length.max(1e-3)
+                            }
+                            JointType::Planar { .. } => {
+                                if off < 2 {
+                                    1.0
+                                } else {
+                                    accumulated_length.max(1e-3)
+                                }
+                            }
+                            JointType::Floating => {
+                                if off < 3 {
+                                    1.0
+                                } else {
+                                    // Unit quaternion delta -> angle <= 2 * ||dq||
+                                    2.0 * accumulated_length.max(1e-3)
+                                }
+                            }
+                        };
+                        self.lever_arm_bounds[link_idx * nq + q_idx] = lever;
+                    }
+                }
+
+                if let Some(v_start) = joint.v_index {
+                    let j_nv = joint.joint_type.nv();
+                    for off in 0..j_nv {
+                        self.ancestor_v_mask[link_idx * nv + v_start + off] = true;
+                    }
                 }
 
                 accumulated_length += joint.origin_transform.translation.vector.norm()
@@ -882,13 +1142,25 @@ impl MultiRobotModel {
     }
 
     /// Returns the neutral (midpoint) configuration of the multi-robot system.
+    ///
+    /// For [`JointType::Floating`] joints, initializes the unit quaternion to `[0, 0, 0, 1]`.
     pub fn neutral_configuration(&self) -> Configuration {
-        Configuration::new(
-            self.dof_limits
-                .iter()
-                .map(|lim| lim.position.midpoint())
-                .collect(),
-        )
+        let mut q: Vec<f64> = self
+            .dof_limits
+            .iter()
+            .map(|lim| lim.position.midpoint())
+            .collect();
+        for joint in &self.joints {
+            if matches!(joint.joint_type, JointType::Floating) {
+                if let Some(q0) = joint.q_index {
+                    q[q0 + 3] = 0.0;
+                    q[q0 + 4] = 0.0;
+                    q[q0 + 5] = 0.0;
+                    q[q0 + 6] = 1.0;
+                }
+            }
+        }
+        Configuration::new(q)
     }
 
     /// Validates that `q` has length `self.dof()` and respects all joint position limits.
@@ -912,37 +1184,34 @@ impl MultiRobotModel {
         Ok(())
     }
 
-    /// Geodesic distance for a single actuated DOF `q_idx` (handles $SO(2)$ wrap-around for `Continuous` joints).
+    /// Geodesic distance for a single configuration coordinate `q_idx` (handles $SO(2)$ wrap-around
+    /// for `Continuous` joints and `Planar` yaw).
     #[inline]
     pub fn dof_distance(&self, q_idx: usize, a: f64, b: f64) -> f64 {
-        let joint = &self.joints[self.actuated_joints[q_idx].index()];
-        match joint.joint_type {
-            JointType::Continuous { .. } => {
-                let diff = (b - a).rem_euclid(TAU);
-                if diff > PI {
-                    TAU - diff
-                } else {
-                    diff
-                }
+        if self.is_q_continuous_angle(q_idx) {
+            let diff = (b - a).rem_euclid(TAU);
+            if diff > PI {
+                TAU - diff
+            } else {
+                diff
             }
-            _ => (b - a).abs(),
+        } else {
+            (b - a).abs()
         }
     }
 
-    /// Signed shortest displacement `(to - from)` for a single actuated DOF `q_idx`
-    /// (wrapped to $[-\pi, \pi]$ for `Continuous` joints).
+    /// Signed shortest displacement `(to - from)` for a single configuration coordinate `q_idx`
+    /// (wrapped to $[-\pi, \pi]$ for `Continuous` joints and `Planar` yaw).
     #[inline]
     pub fn dof_signed_diff(&self, q_idx: usize, from: f64, to: f64) -> f64 {
-        let joint = &self.joints[self.actuated_joints[q_idx].index()];
-        match joint.joint_type {
-            JointType::Continuous { .. } => {
-                let mut diff = (to - from).rem_euclid(TAU);
-                if diff > PI {
-                    diff -= TAU;
-                }
-                diff
+        if self.is_q_continuous_angle(q_idx) {
+            let mut diff = (to - from).rem_euclid(TAU);
+            if diff > PI {
+                diff -= TAU;
             }
-            _ => to - from,
+            diff
+        } else {
+            to - from
         }
     }
 
@@ -959,22 +1228,212 @@ impl MultiRobotModel {
     }
 
     /// Geodesic interpolation in C-space between `q0` and `q1` at `alpha` $\in [0, 1]$ into `out_q`.
+    ///
+    /// Performs $SO(2)$ shortest-arc interpolation for `Continuous` joints and `Planar` yaw,
+    /// and unit-quaternion SLERP for `Floating` joints.
     pub fn interpolate(&self, q0: &[f64], q1: &[f64], alpha: f64, out_q: &mut [f64]) {
-        debug_assert_eq!(q0.len(), self.dof());
-        debug_assert_eq!(q1.len(), self.dof());
-        debug_assert_eq!(out_q.len(), self.dof());
-        for k in 0..self.dof() {
-            let joint = &self.joints[self.actuated_joints[k].index()];
-            out_q[k] = match joint.joint_type {
-                JointType::Continuous { .. } => {
-                    let mut diff = (q1[k] - q0[k]).rem_euclid(TAU);
-                    if diff > PI {
-                        diff -= TAU;
-                    }
-                    (q0[k] + alpha * diff + PI).rem_euclid(TAU) - PI
-                }
-                _ => q0[k] + alpha * (q1[k] - q0[k]),
+        debug_assert_eq!(q0.len(), self.nq());
+        debug_assert_eq!(q1.len(), self.nq());
+        debug_assert_eq!(out_q.len(), self.nq());
+        for joint in &self.joints {
+            let Some(qi) = joint.q_index else {
+                continue;
             };
+            match joint.joint_type {
+                JointType::Fixed => {}
+                JointType::Continuous { .. } => {
+                    let diff = self.dof_signed_diff(qi, q0[qi], q1[qi]);
+                    out_q[qi] = (q0[qi] + alpha * diff + PI).rem_euclid(TAU) - PI;
+                }
+                JointType::Revolute { .. } | JointType::Prismatic { .. } => {
+                    out_q[qi] = q0[qi] + alpha * (q1[qi] - q0[qi]);
+                }
+                JointType::Planar { .. } => {
+                    out_q[qi] = q0[qi] + alpha * (q1[qi] - q0[qi]);
+                    out_q[qi + 1] = q0[qi + 1] + alpha * (q1[qi + 1] - q0[qi + 1]);
+                    let dyaw = self.dof_signed_diff(qi + 2, q0[qi + 2], q1[qi + 2]);
+                    out_q[qi + 2] = (q0[qi + 2] + alpha * dyaw + PI).rem_euclid(TAU) - PI;
+                }
+                JointType::Floating => {
+                    for off in 0..3 {
+                        out_q[qi + off] = q0[qi + off] + alpha * (q1[qi + off] - q0[qi + off]);
+                    }
+                    let qa = UnitQuaternion::new_normalize(Quaternion::new(
+                        q0[qi + 6],
+                        q0[qi + 3],
+                        q0[qi + 4],
+                        q0[qi + 5],
+                    ));
+                    let qb = UnitQuaternion::new_normalize(Quaternion::new(
+                        q1[qi + 6],
+                        q1[qi + 3],
+                        q1[qi + 4],
+                        q1[qi + 5],
+                    ));
+                    let qi_slerp = qa.slerp(&qb, alpha);
+                    let c = qi_slerp.coords;
+                    out_q[qi + 3] = c.x;
+                    out_q[qi + 4] = c.y;
+                    out_q[qi + 5] = c.z;
+                    out_q[qi + 6] = c.w;
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation tangent-space integration $q_{\text{out}} = q \oplus (v \cdot \Delta t)$
+    /// mapping a velocity vector `v` (length `self.nv()`) onto configuration `q` (length `self.nq()`).
+    ///
+    /// Handles:
+    /// - `Revolute` / `Prismatic`: Euler integration clamped to position bounds.
+    /// - `Continuous`: $SO(2)$ wrap-around to $[-\pi, \pi]$.
+    /// - `Planar { Holonomic }`: `[x + vx*dt, y + vy*dt, wrap(yaw + omega*dt)]`.
+    /// - `Planar { DiffDrive | Ackermann }`: non-holonomic heading integration
+    ///   `[x + v_fwd*cos(yaw)*dt, y + v_fwd*sin(yaw)*dt, wrap(yaw + omega*dt)]`
+    ///   (with Ackermann curvature clamping when configured).
+    /// - `Floating`: translation Euler step + left-multiplied $SO(3)$ exponential map.
+    pub fn integrate_velocity(&self, q: &[f64], v: &[f64], dt: f64, out_q: &mut [f64]) {
+        debug_assert_eq!(q.len(), self.nq());
+        debug_assert_eq!(v.len(), self.nv());
+        debug_assert_eq!(out_q.len(), self.nq());
+
+        for joint in &self.joints {
+            let (Some(qi), Some(vi)) = (joint.q_index, joint.v_index) else {
+                continue;
+            };
+            match joint.joint_type {
+                JointType::Fixed => {}
+                JointType::Revolute { .. } | JointType::Prismatic { .. } => {
+                    out_q[qi] = self.dof_limits[qi].position.clamp(q[qi] + v[vi] * dt);
+                }
+                JointType::Continuous { .. } => {
+                    out_q[qi] = (q[qi] + v[vi] * dt + PI).rem_euclid(TAU) - PI;
+                }
+                JointType::Planar { drive } => {
+                    let yaw = q[qi + 2];
+                    match drive {
+                        PlanarDrive::Holonomic => {
+                            out_q[qi] = self.dof_limits[qi].position.clamp(q[qi] + v[vi] * dt);
+                            out_q[qi + 1] = self.dof_limits[qi + 1]
+                                .position
+                                .clamp(q[qi + 1] + v[vi + 1] * dt);
+                            out_q[qi + 2] = (yaw + v[vi + 2] * dt + PI).rem_euclid(TAU) - PI;
+                        }
+                        PlanarDrive::DiffDrive => {
+                            let v_fwd = v[vi];
+                            let omega = v[vi + 1];
+                            let (sy, cy) = yaw.sin_cos();
+                            out_q[qi] =
+                                self.dof_limits[qi].position.clamp(q[qi] + v_fwd * cy * dt);
+                            out_q[qi + 1] = self.dof_limits[qi + 1]
+                                .position
+                                .clamp(q[qi + 1] + v_fwd * sy * dt);
+                            out_q[qi + 2] = (yaw + omega * dt + PI).rem_euclid(TAU) - PI;
+                        }
+                        PlanarDrive::Ackermann {
+                            wheelbase,
+                            max_steer_rad,
+                        } => {
+                            let v_fwd = v[vi];
+                            let max_omega = if wheelbase > 1e-6 {
+                                v_fwd.abs() * max_steer_rad.abs().tan() / wheelbase
+                            } else {
+                                f64::INFINITY
+                            };
+                            let omega = v[vi + 1].clamp(-max_omega, max_omega);
+                            let (sy, cy) = yaw.sin_cos();
+                            out_q[qi] =
+                                self.dof_limits[qi].position.clamp(q[qi] + v_fwd * cy * dt);
+                            out_q[qi + 1] = self.dof_limits[qi + 1]
+                                .position
+                                .clamp(q[qi + 1] + v_fwd * sy * dt);
+                            out_q[qi + 2] = (yaw + omega * dt + PI).rem_euclid(TAU) - PI;
+                        }
+                    }
+                }
+                JointType::Floating => {
+                    for off in 0..3 {
+                        out_q[qi + off] = self.dof_limits[qi + off]
+                            .position
+                            .clamp(q[qi + off] + v[vi + off] * dt);
+                    }
+                    let q_curr = UnitQuaternion::new_normalize(Quaternion::new(
+                        q[qi + 6],
+                        q[qi + 3],
+                        q[qi + 4],
+                        q[qi + 5],
+                    ));
+                    let omega_dt = Vector3::new(v[vi + 3] * dt, v[vi + 4] * dt, v[vi + 5] * dt);
+                    let dq = UnitQuaternion::from_scaled_axis(omega_dt);
+                    let q_next = dq * q_curr;
+                    let c = q_next.coords;
+                    out_q[qi + 3] = c.x;
+                    out_q[qi + 4] = c.y;
+                    out_q[qi + 5] = c.z;
+                    out_q[qi + 6] = c.w;
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation tangent-space difference $v = q_{\text{to}} \ominus q_{\text{from}}$
+    /// (length `self.nv()`) suitable for proportional joint/base reference tracking.
+    pub fn configuration_velocity_diff(&self, q_from: &[f64], q_to: &[f64], out_v: &mut [f64]) {
+        debug_assert_eq!(q_from.len(), self.nq());
+        debug_assert_eq!(q_to.len(), self.nq());
+        debug_assert_eq!(out_v.len(), self.nv());
+
+        for joint in &self.joints {
+            let (Some(qi), Some(vi)) = (joint.q_index, joint.v_index) else {
+                continue;
+            };
+            match joint.joint_type {
+                JointType::Fixed => {}
+                JointType::Revolute { .. }
+                | JointType::Continuous { .. }
+                | JointType::Prismatic { .. } => {
+                    out_v[vi] = self.dof_signed_diff(qi, q_from[qi], q_to[qi]);
+                }
+                JointType::Planar { drive } => {
+                    let dx = q_to[qi] - q_from[qi];
+                    let dy = q_to[qi + 1] - q_from[qi + 1];
+                    let dyaw = self.dof_signed_diff(qi + 2, q_from[qi + 2], q_to[qi + 2]);
+                    match drive {
+                        PlanarDrive::Holonomic => {
+                            out_v[vi] = dx;
+                            out_v[vi + 1] = dy;
+                            out_v[vi + 2] = dyaw;
+                        }
+                        PlanarDrive::DiffDrive | PlanarDrive::Ackermann { .. } => {
+                            let (sy, cy) = q_from[qi + 2].sin_cos();
+                            // Project planar position error onto current forward heading
+                            out_v[vi] = dx * cy + dy * sy;
+                            out_v[vi + 1] = dyaw;
+                        }
+                    }
+                }
+                JointType::Floating => {
+                    for off in 0..3 {
+                        out_v[vi + off] = q_to[qi + off] - q_from[qi + off];
+                    }
+                    let qa = UnitQuaternion::new_normalize(Quaternion::new(
+                        q_from[qi + 6],
+                        q_from[qi + 3],
+                        q_from[qi + 4],
+                        q_from[qi + 5],
+                    ));
+                    let qb = UnitQuaternion::new_normalize(Quaternion::new(
+                        q_to[qi + 6],
+                        q_to[qi + 3],
+                        q_to[qi + 4],
+                        q_to[qi + 5],
+                    ));
+                    let rot_err = (qb * qa.inverse()).scaled_axis();
+                    out_v[vi + 3] = rot_err.x;
+                    out_v[vi + 4] = rot_err.y;
+                    out_v[vi + 5] = rot_err.z;
+                }
+            }
         }
     }
 }

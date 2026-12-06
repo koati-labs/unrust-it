@@ -229,30 +229,30 @@ impl ReactiveServoController {
         env: &CollisionEnvironment,
         config: ReactiveServoConfig,
     ) -> Self {
-        let dof = model.dof();
+        let nv = model.nv();
         Self {
             config,
             workspace: env.create_workspace(model),
             witnesses: Vec::with_capacity(64),
-            j_dist_row: vec![0.0; dof],
-            j_tan_row: vec![0.0; dof],
-            curl_dq: vec![0.0; dof],
-            dq_scratch: vec![0.0; dof],
-            j_full_buf: DMatrix::zeros(6, dof),
+            j_dist_row: vec![0.0; nv],
+            j_tan_row: vec![0.0; nv],
+            curl_dq: vec![0.0; nv],
+            dq_scratch: vec![0.0; nv],
+            j_full_buf: DMatrix::zeros(6, nv),
             v_des_buf: Vec::with_capacity(24),
-            j_task_buf: Vec::with_capacity(24 * dof),
+            j_task_buf: Vec::with_capacity(24 * nv),
             gram_buf: Vec::with_capacity(24 * 24),
             rhs_buf: Vec::with_capacity(24),
             mf_res_buf: DVector::zeros(6),
-            mf_jac_buf: DMatrix::zeros(6, dof),
-            inv_dof_weights: vec![1.0; dof],
-            cbf_a_rows: Vec::with_capacity(64 * dof),
+            mf_jac_buf: DMatrix::zeros(6, nv),
+            inv_dof_weights: vec![1.0; nv],
+            cbf_a_rows: Vec::with_capacity(64 * nv),
             cbf_b_rhs: Vec::with_capacity(64),
             cbf_a_winv_a: Vec::with_capacity(64),
             cbf_lambdas: Vec::with_capacity(64),
-            qp_p_box: vec![0.0; dof],
-            lb: vec![0.0; dof],
-            ub: vec![0.0; dof],
+            qp_p_box: vec![0.0; nv],
+            lb: vec![0.0; nv],
+            ub: vec![0.0; nv],
         }
     }
 
@@ -320,11 +320,16 @@ impl ReactiveServoController {
         manifold: Option<&dyn ConstraintManifold>,
         out_dq_cmd: &mut [f64],
     ) -> Result<(), ControlError> {
-        let dof = model.dof();
-        if q_current.len() != dof || dq_current.len() != dof || out_dq_cmd.len() != dof {
+        let nq = model.nq();
+        let dof = model.nv();
+        if q_current.len() != nq || dq_current.len() != dof || out_dq_cmd.len() != dof {
             return Err(ControlError::Robot(RobotError::WrongDof {
-                expected: dof,
-                actual: q_current.len(),
+                expected: if q_current.len() != nq { nq } else { dof },
+                actual: if q_current.len() != nq {
+                    q_current.len()
+                } else {
+                    dq_current.len().min(out_dq_cmd.len())
+                },
             }));
         }
         if let Some(mask) = &self.config.active_dof_mask {
@@ -337,14 +342,14 @@ impl ReactiveServoController {
         }
         let is_active = |k: usize| self.config.active_dof_mask.as_ref().is_none_or(|m| m[k]);
 
-        // Refresh inverse priority weights per DOF
+        // Refresh inverse priority weights per velocity DOF
         self.inv_dof_weights.resize(dof, 1.0);
         for k in 0..dof {
             if !is_active(k) {
                 self.inv_dof_weights[k] = 0.0;
                 continue;
             }
-            let robot_id = model.joint(model.actuated_joint(k)).robot;
+            let robot_id = model.joint(model.v_joint(k)).robot;
             let w = self
                 .config
                 .arm_priorities
@@ -367,28 +372,35 @@ impl ReactiveServoController {
             &mut self.witnesses,
         )?;
 
-        // 2a. Initialize nominal velocity (posture attraction + JointReference overrides)
+        // 2a. Initialize nominal velocity (posture attraction on 1-DOF joints + JointReference overrides)
         self.dq_scratch.resize(dof, 0.0);
         for k in 0..dof {
-            let q_mid = model.dof_limits()[k].position.midpoint();
-            self.dq_scratch[k] = if is_active(k) {
-                self.config.posture_gain * (q_mid - q_current[k])
+            let joint = model.joint(model.v_joint(k));
+            if is_active(k) && joint.joint_type.nq() == 1 && joint.joint_type.nv() == 1 {
+                let qi = joint.q_index.unwrap();
+                let q_mid = model.dof_limits()[qi].position.midpoint();
+                self.dq_scratch[k] = self.config.posture_gain * (q_mid - q_current[qi]);
             } else {
-                0.0
-            };
+                self.dq_scratch[k] = 0.0;
+            }
         }
 
         if let Some((q_ref, dq_ref, kp)) = direct_joint_ref {
-            if q_ref.len() != dof || dq_ref.len() != dof {
+            if q_ref.len() != nq || dq_ref.len() != dof {
                 return Err(ControlError::Robot(RobotError::WrongDof {
-                    expected: dof,
-                    actual: q_ref.len().min(dq_ref.len()),
+                    expected: if q_ref.len() != nq { nq } else { dof },
+                    actual: if q_ref.len() != nq {
+                        q_ref.len()
+                    } else {
+                        dq_ref.len()
+                    },
                 }));
             }
+            self.curl_dq.resize(dof, 0.0);
+            model.configuration_velocity_diff(q_current, q_ref, &mut self.curl_dq);
             for k in 0..dof {
                 if is_active(k) {
-                    let err = model.dof_signed_diff(k, q_current[k], q_ref[k]);
-                    self.dq_scratch[k] = dq_ref[k] + kp * err;
+                    self.dq_scratch[k] = dq_ref[k] + kp * self.curl_dq[k];
                 }
             }
         }
@@ -403,16 +415,21 @@ impl ReactiveServoController {
             {
                 match q_indices {
                     None => {
-                        if q_ref.len() != dof || dq_ref.len() != dof {
+                        if q_ref.len() != nq || dq_ref.len() != dof {
                             return Err(ControlError::Robot(RobotError::WrongDof {
-                                expected: dof,
-                                actual: q_ref.len().min(dq_ref.len()),
+                                expected: if q_ref.len() != nq { nq } else { dof },
+                                actual: if q_ref.len() != nq {
+                                    q_ref.len()
+                                } else {
+                                    dq_ref.len()
+                                },
                             }));
                         }
+                        self.curl_dq.resize(dof, 0.0);
+                        model.configuration_velocity_diff(q_current, q_ref, &mut self.curl_dq);
                         for k in 0..dof {
                             if is_active(k) {
-                                let err = model.dof_signed_diff(k, q_current[k], q_ref[k]);
-                                self.dq_scratch[k] = dq_ref[k] + kp * err;
+                                self.dq_scratch[k] = dq_ref[k] + kp * self.curl_dq[k];
                             }
                         }
                     }
@@ -600,7 +617,7 @@ impl ReactiveServoController {
         let dt = self.config.dt.max(1e-4);
         self.lb.resize(dof, 0.0);
         self.ub.resize(dof, 0.0);
-        for (k, lim) in model.dof_limits().iter().enumerate() {
+        for (k, lim) in model.v_limits().iter().enumerate() {
             if !is_active(k) {
                 self.lb[k] = 0.0;
                 self.ub[k] = 0.0;
@@ -608,15 +625,23 @@ impl ReactiveServoController {
             }
             let v_max = lim.max_velocity;
             let a_max = lim.max_acceleration;
-            let pos_lb = if lim.position.min.is_finite() {
-                (lim.position.min - q_current[k]) / dt
+            let joint = model.joint(model.v_joint(k));
+            let (pos_lb, pos_ub) = if joint.joint_type.nq() == 1 && joint.joint_type.nv() == 1 {
+                let qi = joint.q_index.unwrap();
+                let q_lim = model.dof_limits()[qi].position;
+                let lb = if q_lim.min.is_finite() {
+                    (q_lim.min - q_current[qi]) / dt
+                } else {
+                    -v_max
+                };
+                let ub = if q_lim.max.is_finite() {
+                    (q_lim.max - q_current[qi]) / dt
+                } else {
+                    v_max
+                };
+                (lb, ub)
             } else {
-                -v_max
-            };
-            let pos_ub = if lim.position.max.is_finite() {
-                (lim.position.max - q_current[k]) / dt
-            } else {
-                v_max
+                (-v_max, v_max)
             };
             self.lb[k] = (-v_max).max(dq_current[k] - a_max * dt).max(pos_lb);
             self.ub[k] = v_max.min(dq_current[k] + a_max * dt).min(pos_ub);

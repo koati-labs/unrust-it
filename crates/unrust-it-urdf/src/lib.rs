@@ -46,7 +46,7 @@ use thiserror::Error;
 use unrust_it::{
     AllowedCollisionMatrix, BoundingSphere, CollisionEnvironment, CollisionRule, Configuration,
     JointId, JointLimit, JointType, KinodynamicLimits, LinkCapsule, LinkGeometry, LinkId,
-    MultiRobotModel, PlanningGroup, RobotError, RobotId,
+    MultiRobotModel, PlanarDrive, PlanningGroup, RobotError, RobotId,
 };
 
 /// Errors that can occur when parsing URDF or SRDF XML descriptions.
@@ -178,8 +178,30 @@ pub fn add_urdf_file_to_scene(
     prefix: &str,
     base_pose: Isometry3<f64>,
 ) -> Result<UrdfRobotHandle, UrdfError> {
+    add_urdf_file_to_scene_with_parent(model, env, path, robot_id, prefix, None, base_pose)
+}
+
+/// Reads a URDF XML file from `path` and mounts the robot onto an optional existing `parent_link`
+/// (e.g., a mobile base chassis link) at relative `mount_pose`.
+pub fn add_urdf_file_to_scene_with_parent(
+    model: &mut MultiRobotModel,
+    env: &mut CollisionEnvironment,
+    path: impl AsRef<std::path::Path>,
+    robot_id: RobotId,
+    prefix: &str,
+    parent_link: Option<LinkId>,
+    mount_pose: Isometry3<f64>,
+) -> Result<UrdfRobotHandle, UrdfError> {
     let urdf_xml = std::fs::read_to_string(path)?;
-    add_urdf_to_scene(model, env, &urdf_xml, robot_id, prefix, base_pose)
+    add_urdf_to_scene_with_parent(
+        model,
+        env,
+        &urdf_xml,
+        robot_id,
+        prefix,
+        parent_link,
+        mount_pose,
+    )
 }
 
 /// Reads a MoveIt SRDF XML file from `path` and applies it to `model` and `env`.
@@ -204,6 +226,25 @@ pub fn add_urdf_to_scene(
     robot_id: RobotId,
     prefix: &str,
     base_pose: Isometry3<f64>,
+) -> Result<UrdfRobotHandle, UrdfError> {
+    add_urdf_to_scene_with_parent(model, env, urdf_xml, robot_id, prefix, None, base_pose)
+}
+
+/// Parses a URDF XML string and mounts the robot onto an optional existing `parent_link`
+/// (e.g., a mobile chassis link created with [`MultiRobotModel::add_mobile_base`]) at relative
+/// `mount_pose`.
+///
+/// When `parent_link` is `Some(chassis_link)`, the URDF root link is rigidly attached to
+/// `chassis_link` via a `JointType::Fixed` weld and adjacent collision between `chassis_link`
+/// and the URDF root link is disabled automatically in the ACM.
+pub fn add_urdf_to_scene_with_parent(
+    model: &mut MultiRobotModel,
+    env: &mut CollisionEnvironment,
+    urdf_xml: &str,
+    robot_id: RobotId,
+    prefix: &str,
+    parent_link: Option<LinkId>,
+    mount_pose: Isometry3<f64>,
 ) -> Result<UrdfRobotHandle, UrdfError> {
     let doc = roxmltree::Document::parse(urdf_xml)?;
     let robot_node = doc
@@ -307,8 +348,8 @@ pub fn add_urdf_to_scene(
             robot_id,
             prefixed_link,
             prefixed_joint,
-            None,
-            base_pose,
+            parent_link,
+            mount_pose,
             JointType::Fixed,
             None,
             bounding_radius,
@@ -348,7 +389,9 @@ pub fn add_urdf_to_scene(
 
                 if let Some(q_idx) = model.joint(joint_id).q_index {
                     actuated_joints.push(joint_id);
-                    q_indices.push(q_idx);
+                    for off in 0..joint.joint_type.nq() {
+                        q_indices.push(q_idx + off);
+                    }
                 }
 
                 if let Some(geom) = geom_opt {
@@ -1017,6 +1060,54 @@ fn parse_joint_element(node: roxmltree::Node<'_, '_>) -> Result<ParsedUrdfJoint,
                 JointType::Prismatic { axis }
             };
             (jtype, Some(lim))
+        }
+        "planar" => {
+            let drive = match node.attribute("drive").unwrap_or("holonomic") {
+                "diff_drive" | "diffdrive" => PlanarDrive::DiffDrive,
+                "ackermann" => {
+                    let wb = node
+                        .attribute("wheelbase")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.6);
+                    let max_steer = node
+                        .attribute("max_steer_rad")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.6);
+                    PlanarDrive::Ackermann {
+                        wheelbase: wb,
+                        max_steer_rad: max_steer,
+                    }
+                }
+                _ => PlanarDrive::Holonomic,
+            };
+            let max_vel = limit_node
+                .and_then(|l| l.attribute("velocity"))
+                .map(|s| parse_f64(s, "limit velocity"))
+                .transpose()?
+                .unwrap_or(1.5);
+            let lim = KinodynamicLimits::new(
+                JointLimit::new(-10.0, 10.0),
+                max_vel.max(1e-3),
+                max_vel * 3.0,
+                30.0,
+                200.0,
+            );
+            (JointType::Planar { drive }, Some(lim))
+        }
+        "floating" => {
+            let max_vel = limit_node
+                .and_then(|l| l.attribute("velocity"))
+                .map(|s| parse_f64(s, "limit velocity"))
+                .transpose()?
+                .unwrap_or(2.0);
+            let lim = KinodynamicLimits::new(
+                JointLimit::new(-10.0, 10.0),
+                max_vel.max(1e-3),
+                max_vel * 3.0,
+                30.0,
+                200.0,
+            );
+            (JointType::Floating, Some(lim))
         }
         other => return Err(UrdfError::UnsupportedJointType(other.to_string())),
     };

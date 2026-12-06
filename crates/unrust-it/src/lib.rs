@@ -97,7 +97,8 @@ pub mod trajectory;
 pub use batch::{
     BatchIkSolver, BatchMppiOptimizer, BatchRolloutBackend, CpuSimdBatchBackend, EsdfGridF32,
     FlatEndEffectorF32, FlatJointF32, FlatLinkSphereF32, FlatRobotModelF32, FlatSpherePairF32,
-    MppiConfig, MppiOptimizationTrace, RolloutUniformsF32, SPHERE_FLAG_PAYLOAD,
+    MppiConfig, MppiOptimizationTrace, RolloutUniformsF32, JOINT_KIND_FIXED, JOINT_KIND_FLOATING,
+    JOINT_KIND_PLANAR, JOINT_KIND_PRISMATIC, JOINT_KIND_REVOLUTE, SPHERE_FLAG_PAYLOAD,
 };
 #[cfg(feature = "gpu")]
 pub use batch::{GpuRobotContext, ResidentGpuBatchBackend, WgpuBatchBackend};
@@ -127,8 +128,8 @@ pub use scene::{EsdfConfig, ObstacleHandle, ObstacleOptions, SceneError, WorldSc
 pub use robot::{
     AttachedPayload, Configuration, FrameAttachment, FrameGraph, FrameId, FrameNode, JointId,
     JointLimit, JointSpec, JointState, JointType, KinodynamicLimits, LinkId, LinkSpec,
-    MultiRobotModel, ObstacleId, PayloadId, PlanningGroup, Robot, RobotError, RobotId, TaskPose,
-    TaskSpacePoint,
+    MultiRobotModel, ObstacleId, PayloadId, PlanarDrive, PlanningGroup, Robot, RobotError,
+    RobotId, TaskPose, TaskSpacePoint,
 };
 pub use trajectory::{
     CubicSplinePath, JerkLimitedTrajectory, ToppraTrajectory, TrajectorySample,

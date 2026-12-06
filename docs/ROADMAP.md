@@ -14,8 +14,8 @@ This document tracks all completed engineering phases and commits on `main`, alo
 | **2C** | Compound tool payloads, per-pair safety margins, priority QP-CBF + curl, Two-Stage planner | **Complete** | `3f475f6` |
 | **2D** | Declarative scene engine, pure-`wgpu 30` 3D renderer, `egui 0.37` Studio UI, interactive inspectors | **Complete** | `556a732`, `9f8067a`, `1eff888`, `dbcf530` |
 | **3** | Core 1 kHz zero-alloc polish, `WorldScene`, `unrust-it-io` (TOML/JSON), Dual-Rate Pipeline | **Complete** | `5566be0`, `502e854`, `4bba845`, `c61a1cb` |
-| **4** | `unrust-it-perception`: Calibration ingestion, RGB-D/LiDAR/Radar self-filtering, dynamic ESDF + CV-EKF | **Complete** | `a80f551`, `89e3712` |
-| **5** | Mobile manipulators (`nq`/`nv`), CAD mesh ingestion (VHACD), ROS 2 / Zenoh / Python / C ABI | **Planned** | — |
+| **4** | `unrust-it-perception`: Calibration ingestion, RGB-D/LiDAR/Radar self-filtering, dynamic ESDF + CV-EKF | **Complete** | `a80f551`, `89e3712`, `5225acd` |
+| **5** | Mobile manipulators (`nq`/`nv`), CAD mesh ingestion (VHACD), ROS 2 / Zenoh / Python / C ABI | **In Progress (5A Complete)** | — |
 
 ---
 
@@ -112,7 +112,7 @@ This document tracks all completed engineering phases and commits on `main`, alo
 
 ### Phase 5 — Mobile Manipulators, CAD Meshes & Ecosystem
 
-#### Milestone 5A — Mobile Bases & Mobile Manipulators (`nq` / `nv` Separation)
+#### Milestone 5A — Mobile Bases & Mobile Manipulators (`nq` / `nv` Separation) ✅ Complete
 - **Deliverables**:
   - Separate $n_q$ and $n_v$ in `MultiRobotModel`, `TransformBuffer` screw columns, `JointType::Planar { drive: Holonomic | DiffDrive | Ackermann }`, and `JointType::Floating`.
   - Mounting URDF manipulators onto mobile chassis links via `parent_link`.

@@ -27,6 +27,10 @@ pub const JOINT_KIND_FIXED: u32 = 0;
 pub const JOINT_KIND_REVOLUTE: u32 = 1;
 /// Prismatic linear joint (`u32` tag).
 pub const JOINT_KIND_PRISMATIC: u32 = 2;
+/// Planar $SE(2)$ mobile base joint (`q = [x, y, yaw]`, `u32` tag = 3).
+pub const JOINT_KIND_PLANAR: u32 = 3;
+/// Free-floating $SE(3)$ base joint (`q = [x, y, z, qx, qy, qz, qw]`, `u32` tag = 4).
+pub const JOINT_KIND_FLOATING: u32 = 4;
 
 /// Flag on [`FlatLinkSphereF32::flags`] indicating the sphere belongs to an attached payload/tool.
 pub const SPHERE_FLAG_PAYLOAD: u32 = 1;
@@ -180,6 +184,8 @@ impl FlatRobotModelF32 {
                     [axis.x as f32, axis.y as f32, axis.z as f32],
                     JOINT_KIND_PRISMATIC,
                 ),
+                JointType::Planar { .. } => ([0.0, 0.0, 1.0], JOINT_KIND_PLANAR),
+                JointType::Floating => ([0.0, 0.0, 0.0], JOINT_KIND_FLOATING),
             };
             let (min_pos, max_pos) = joint
                 .limits
@@ -901,6 +907,32 @@ impl CpuSimdBatchBackend {
                         base_q,
                     )
                 }
+                JOINT_KIND_PLANAR => {
+                    let qi = joint.q_index as usize;
+                    let local_disp = [q_simd[qi], q_simd[qi + 1], f32x8::ZERO];
+                    let half = q_simd[qi + 2] * f32x8::splat(0.5);
+                    let (s, c) = half.sin_cos();
+                    let j_q = [f32x8::ZERO, f32x8::ZERO, s, c];
+                    (
+                        simd_transform_point(&base_t, &base_q, &local_disp),
+                        simd_quat_mul(&base_q, &j_q),
+                    )
+                }
+                JOINT_KIND_FLOATING => {
+                    let qi = joint.q_index as usize;
+                    let local_disp = [q_simd[qi], q_simd[qi + 1], q_simd[qi + 2]];
+                    let qx = q_simd[qi + 3];
+                    let qy = q_simd[qi + 4];
+                    let qz = q_simd[qi + 5];
+                    let qw = q_simd[qi + 6];
+                    let norm_sq = qx * qx + qy * qy + qz * qz + qw * qw;
+                    let inv_n = f32x8::ONE / norm_sq.max(f32x8::splat(1e-12)).sqrt();
+                    let j_q = [qx * inv_n, qy * inv_n, qz * inv_n, qw * inv_n];
+                    (
+                        simd_transform_point(&base_t, &base_q, &local_disp),
+                        simd_quat_mul(&base_q, &j_q),
+                    )
+                }
                 _ => (base_t, base_q),
             };
 
@@ -1006,6 +1038,32 @@ impl CpuSimdBatchBackend {
                         joint.axis_xyz[2] * q_val,
                     ];
                     (scalar_transform_point(&base_t, &base_q, &disp), base_q)
+                }
+                JOINT_KIND_PLANAR => {
+                    let qi = joint.q_index as usize;
+                    let disp = [q[qi], q[qi + 1], 0.0];
+                    let (s, c) = (0.5 * q[qi + 2]).sin_cos();
+                    let j_q = [0.0, 0.0, s, c];
+                    (
+                        scalar_transform_point(&base_t, &base_q, &disp),
+                        scalar_quat_mul(&base_q, &j_q),
+                    )
+                }
+                JOINT_KIND_FLOATING => {
+                    let qi = joint.q_index as usize;
+                    let disp = [q[qi], q[qi + 1], q[qi + 2]];
+                    let (qx, qy, qz, qw) = (q[qi + 3], q[qi + 4], q[qi + 5], q[qi + 6]);
+                    let n2 = qx * qx + qy * qy + qz * qz + qw * qw;
+                    let j_q = if n2 > 1e-12 {
+                        let inv_n = n2.sqrt().recip();
+                        [qx * inv_n, qy * inv_n, qz * inv_n, qw * inv_n]
+                    } else {
+                        [0.0, 0.0, 0.0, 1.0]
+                    };
+                    (
+                        scalar_transform_point(&base_t, &base_q, &disp),
+                        scalar_quat_mul(&base_q, &j_q),
+                    )
                 }
                 _ => (base_t, base_q),
             };

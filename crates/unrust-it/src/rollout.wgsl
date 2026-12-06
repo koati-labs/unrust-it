@@ -135,8 +135,8 @@ fn fk_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    var link_t: array<vec3<f32>, 64>;
-    var link_q: array<vec4<f32>, 64>;
+    var link_t: array<vec3<f32>, 128>;
+    var link_q: array<vec4<f32>, 128>;
     let q_offset = b * params.dof;
 
     for (var j_idx: u32 = 0u; j_idx < params.num_links; j_idx = j_idx + 1u) {
@@ -167,6 +167,32 @@ fn fk_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else if (joint.kind == 2u) {
             let disp = joint.axis_xyz * q_val;
             c_t = transform_point(base_t, base_q, disp);
+        } else if (joint.kind == 3u) {
+            // Planar SE(2): q = [x, y, yaw]
+            let qx = q_batch[q_offset + joint.q_index + 0u];
+            let qy = q_batch[q_offset + joint.q_index + 1u];
+            let yaw = q_batch[q_offset + joint.q_index + 2u];
+            c_t = transform_point(base_t, base_q, vec3<f32>(qx, qy, 0.0));
+            let half = 0.5 * yaw;
+            let j_q = vec4<f32>(0.0, 0.0, sin(half), cos(half));
+            c_q = quat_mul(base_q, j_q);
+        } else if (joint.kind == 4u) {
+            // Floating SE(3): q = [tx, ty, tz, qx, qy, qz, qw]
+            let tx = q_batch[q_offset + joint.q_index + 0u];
+            let ty = q_batch[q_offset + joint.q_index + 1u];
+            let tz = q_batch[q_offset + joint.q_index + 2u];
+            let rx = q_batch[q_offset + joint.q_index + 3u];
+            let ry = q_batch[q_offset + joint.q_index + 4u];
+            let rz = q_batch[q_offset + joint.q_index + 5u];
+            let rw = q_batch[q_offset + joint.q_index + 6u];
+            c_t = transform_point(base_t, base_q, vec3<f32>(tx, ty, tz));
+            let raw_q = vec4<f32>(rx, ry, rz, rw);
+            let n2 = dot(raw_q, raw_q);
+            var j_q = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            if (n2 > 1e-12) {
+                j_q = raw_q * inverseSqrt(n2);
+            }
+            c_q = quat_mul(base_q, j_q);
         }
 
         link_t[joint.child_link] = c_t;

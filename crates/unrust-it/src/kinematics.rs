@@ -2,8 +2,8 @@
 //! and multi-target damped least-squares inverse kinematics.
 
 use crate::robot::{
-    Configuration, FrameAttachment, FrameId, JointType, LinkId, MultiRobotModel, Robot, RobotError,
-    TaskPose, TaskSpacePoint,
+    Configuration, FrameAttachment, FrameId, JointType, LinkId, MultiRobotModel, PlanarDrive,
+    Robot, RobotError, TaskPose, TaskSpacePoint,
 };
 use nalgebra::{DMatrix, DMatrixViewMut, DVector, Isometry3, Point3, Vector3};
 use thiserror::Error;
@@ -35,40 +35,45 @@ pub enum KinematicsError {
     NotImplemented,
 }
 
-/// Pre-allocated, zero-allocation workspace holding evaluated world poses and joint screw axes.
+/// Pre-allocated, zero-allocation workspace holding evaluated world poses and per-velocity-DOF
+/// world screw columns (`len = model.nv()`).
 #[derive(Debug, Clone)]
 pub struct TransformBuffer {
     /// World-from-link poses `T_world_link[link_id]`.
     link_poses: Vec<Isometry3<f64>>,
     /// World-from-frame poses `T_world_frame[frame_id]`.
     frame_poses: Vec<Isometry3<f64>>,
-    /// World-space joint origins `o_joint[joint_id]`.
-    joint_origins_world: Vec<Point3<f64>>,
-    /// World-space joint axes `axis_joint[joint_id]`.
-    joint_axes_world: Vec<Vector3<f64>>,
+    /// World-space linear velocity component for each velocity DOF `0..nv`.
+    v_screw_linear: Vec<Vector3<f64>>,
+    /// World-space angular velocity axis for each velocity DOF `0..nv`.
+    v_screw_angular: Vec<Vector3<f64>>,
+    /// World-space rotation pivot origin for each velocity DOF `0..nv`.
+    v_screw_origin: Vec<Point3<f64>>,
 }
 
 impl TransformBuffer {
     /// Allocates a workspace sized for `model`.
     pub fn from_model(model: &MultiRobotModel) -> Self {
+        let nv = model.nv();
         Self {
             link_poses: vec![Isometry3::identity(); model.num_links()],
             frame_poses: vec![Isometry3::identity(); model.frame_graph().num_frames()],
-            joint_origins_world: vec![Point3::origin(); model.num_joints()],
-            joint_axes_world: vec![Vector3::zeros(); model.num_joints()],
+            v_screw_linear: vec![Vector3::zeros(); nv],
+            v_screw_angular: vec![Vector3::zeros(); nv],
+            v_screw_origin: vec![Point3::origin(); nv],
         }
     }
 
     /// Ensures internal buffers are sized for `model` without reallocating if capacity suffices.
     pub fn resize_for(&mut self, model: &MultiRobotModel) {
+        let nv = model.nv();
         self.link_poses
             .resize(model.num_links(), Isometry3::identity());
         self.frame_poses
             .resize(model.frame_graph().num_frames(), Isometry3::identity());
-        self.joint_origins_world
-            .resize(model.num_joints(), Point3::origin());
-        self.joint_axes_world
-            .resize(model.num_joints(), Vector3::zeros());
+        self.v_screw_linear.resize(nv, Vector3::zeros());
+        self.v_screw_angular.resize(nv, Vector3::zeros());
+        self.v_screw_origin.resize(nv, Point3::origin());
     }
 
     /// $O(1)$ lookup of a link's world pose $T_{\text{world}}^{\text{link}}$.
@@ -127,19 +132,70 @@ impl MultiRobotModel {
                 None => Isometry3::identity(),
             };
             let joint_base_world = parent_pose * joint.origin_transform;
-            buf.joint_origins_world[joint.id.index()] =
-                Point3::from(joint_base_world.translation.vector);
-
-            if let Some(local_axis) = joint.joint_type.local_axis() {
-                buf.joint_axes_world[joint.id.index()] =
-                    joint_base_world.rotation * local_axis.into_inner();
-            } else {
-                buf.joint_axes_world[joint.id.index()] = Vector3::zeros();
-            }
-
-            let q_val = joint.q_index.map(|idx| q[idx]).unwrap_or(0.0);
-            let child_pose = joint_base_world * joint.joint_type.local_transform(q_val);
+            let nq_j = joint.joint_type.nq();
+            let local_tf = match joint.q_index {
+                Some(qi) if nq_j > 0 => joint.joint_type.local_transform_slice(&q[qi..qi + nq_j]),
+                _ => Isometry3::identity(),
+            };
+            let child_pose = joint_base_world * local_tf;
             buf.link_poses[joint.child_link.index()] = child_pose;
+
+            if let Some(vi) = joint.v_index {
+                let r_base = joint_base_world.rotation;
+                let o_base = Point3::from(joint_base_world.translation.vector);
+                let o_child = Point3::from(child_pose.translation.vector);
+                match joint.joint_type {
+                    JointType::Fixed => {}
+                    JointType::Revolute { axis } | JointType::Continuous { axis } => {
+                        buf.v_screw_linear[vi] = Vector3::zeros();
+                        buf.v_screw_angular[vi] = r_base * axis.into_inner();
+                        buf.v_screw_origin[vi] = o_base;
+                    }
+                    JointType::Prismatic { axis } => {
+                        buf.v_screw_linear[vi] = r_base * axis.into_inner();
+                        buf.v_screw_angular[vi] = Vector3::zeros();
+                        buf.v_screw_origin[vi] = o_base;
+                    }
+                    JointType::Planar { drive } => match drive {
+                        PlanarDrive::Holonomic => {
+                            buf.v_screw_linear[vi] = r_base * Vector3::x();
+                            buf.v_screw_angular[vi] = Vector3::zeros();
+                            buf.v_screw_origin[vi] = o_child;
+
+                            buf.v_screw_linear[vi + 1] = r_base * Vector3::y();
+                            buf.v_screw_angular[vi + 1] = Vector3::zeros();
+                            buf.v_screw_origin[vi + 1] = o_child;
+
+                            buf.v_screw_linear[vi + 2] = Vector3::zeros();
+                            buf.v_screw_angular[vi + 2] = r_base * Vector3::z();
+                            buf.v_screw_origin[vi + 2] = o_child;
+                        }
+                        PlanarDrive::DiffDrive | PlanarDrive::Ackermann { .. } => {
+                            // Forward heading in world frame = child_pose.rotation * +X
+                            buf.v_screw_linear[vi] = child_pose.rotation * Vector3::x();
+                            buf.v_screw_angular[vi] = Vector3::zeros();
+                            buf.v_screw_origin[vi] = o_child;
+
+                            buf.v_screw_linear[vi + 1] = Vector3::zeros();
+                            buf.v_screw_angular[vi + 1] = r_base * Vector3::z();
+                            buf.v_screw_origin[vi + 1] = o_child;
+                        }
+                    },
+                    JointType::Floating => {
+                        let axes = [Vector3::x(), Vector3::y(), Vector3::z()];
+                        for (k, ax) in axes.iter().enumerate() {
+                            let w_ax = r_base * ax;
+                            buf.v_screw_linear[vi + k] = w_ax;
+                            buf.v_screw_angular[vi + k] = Vector3::zeros();
+                            buf.v_screw_origin[vi + k] = o_child;
+
+                            buf.v_screw_linear[vi + 3 + k] = Vector3::zeros();
+                            buf.v_screw_angular[vi + 3 + k] = w_ax;
+                            buf.v_screw_origin[vi + 3 + k] = o_child;
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Single linear pass over topologically ordered coordinate frames
@@ -156,23 +212,23 @@ impl MultiRobotModel {
         Ok(())
     }
 
-    /// Computes the $6 \times N_{\text{dof}}$ world-aligned geometric Jacobian $J(q)$ of `target_frame`
+    /// Computes the $6 \times n_v$ world-aligned geometric Jacobian $J(q)$ of `target_frame`
     /// after `forward_kinematics` has been evaluated into `buf`.
     ///
-    /// - Rows `0..3`: linear velocity Jacobian $J_v(q)$ in world coordinates ($\dot{p} = J_v \dot{q}$).
-    /// - Rows `3..6`: angular velocity Jacobian $J_\omega(q)$ in world coordinates ($\omega = J_\omega \dot{q}$).
+    /// - Rows `0..3`: linear velocity Jacobian $J_v(q)$ in world coordinates ($\dot{p} = J_v v$).
+    /// - Rows `3..6`: angular velocity Jacobian $J_\omega(q)$ in world coordinates ($\omega = J_\omega v$).
     pub fn geometric_jacobian(
         &self,
         buf: &TransformBuffer,
         target_frame: FrameId,
         mut out_jacobian: DMatrixViewMut<'_, f64>,
     ) -> Result<(), KinematicsError> {
-        let dof = self.dof();
-        if out_jacobian.nrows() != 6 || out_jacobian.ncols() != dof {
+        let nv = self.nv();
+        if out_jacobian.nrows() != 6 || out_jacobian.ncols() != nv {
             return Err(KinematicsError::InvalidJacobianShape {
                 actual_rows: out_jacobian.nrows(),
                 actual_cols: out_jacobian.ncols(),
-                expected_cols: dof,
+                expected_cols: nv,
             });
         }
         let Some(frame_node) = self.frame_graph().node(target_frame) else {
@@ -195,7 +251,7 @@ impl MultiRobotModel {
         Ok(())
     }
 
-    /// Computes the 6D world screw column `[vx, vy, vz, wx, wy, wz]` of joint `q_idx`
+    /// Computes the 6D world screw column `[vx, vy, vz, wx, wy, wz]` of velocity DOF `v_idx`
     /// for `point_world` rigidly attached to `link`.
     #[inline]
     pub(crate) fn point_screw_column(
@@ -203,27 +259,20 @@ impl MultiRobotModel {
         buf: &TransformBuffer,
         link: LinkId,
         point_world: &Point3<f64>,
-        q_idx: usize,
+        v_idx: usize,
     ) -> [f64; 6] {
-        if !self.is_dof_ancestor_of_link(link, q_idx) {
+        if !self.is_v_ancestor_of_link(link, v_idx) {
             return [0.0; 6];
         }
-        let joint_id = self.actuated_joint(q_idx);
-        let joint = self.joint(joint_id);
-        let axis_w = &buf.joint_axes_world[joint_id.index()];
-        match joint.joint_type {
-            JointType::Fixed => [0.0; 6],
-            JointType::Revolute { .. } | JointType::Continuous { .. } => {
-                let origin_w = &buf.joint_origins_world[joint_id.index()];
-                let r = point_world - origin_w;
-                let v = axis_w.cross(&r);
-                [v.x, v.y, v.z, axis_w.x, axis_w.y, axis_w.z]
-            }
-            JointType::Prismatic { .. } => [axis_w.x, axis_w.y, axis_w.z, 0.0, 0.0, 0.0],
-        }
+        let lin = &buf.v_screw_linear[v_idx];
+        let ang = &buf.v_screw_angular[v_idx];
+        let origin_w = &buf.v_screw_origin[v_idx];
+        let r = point_world - origin_w;
+        let v = lin + ang.cross(&r);
+        [v.x, v.y, v.z, ang.x, ang.y, ang.z]
     }
 
-    /// Populates the $6 \times N_{\text{dof}}$ world-aligned geometric Jacobian for an arbitrary
+    /// Populates the $6 \times n_v$ world-aligned geometric Jacobian for an arbitrary
     /// world point `point_world` rigidly attached to `link`.
     pub fn compute_point_and_angular_jacobian_on_link(
         &self,
@@ -232,20 +281,20 @@ impl MultiRobotModel {
         point_world: &Point3<f64>,
         out_jacobian: &mut DMatrixViewMut<'_, f64>,
     ) {
-        let dof = self.dof();
-        for q_idx in 0..dof {
-            let col = self.point_screw_column(buf, link, point_world, q_idx);
+        let nv = self.nv();
+        for v_idx in 0..nv {
+            let col = self.point_screw_column(buf, link, point_world, v_idx);
             for (r, &val) in col.iter().enumerate() {
-                out_jacobian[(r, q_idx)] = val;
+                out_jacobian[(r, v_idx)] = val;
             }
         }
     }
 
     /// Allocation-free projection of a link point's linear Jacobian onto a world-space direction:
-    /// accumulates `scale * (normal_world^T * J_p(q))` into `out_grad_q` ($1 \times N_{\text{dof}}$).
+    /// accumulates `scale * (normal_world^T * J_p(q))` into `out_grad_v` ($1 \times n_v$).
     ///
     /// Uses the cross-product screw identity:
-    /// $\hat{\mathbf{n}} \cdot (\boldsymbol{\omega}_k \times (\mathbf{p} - \mathbf{o}_k)) = ((\mathbf{p} - \mathbf{o}_k) \times \hat{\mathbf{n}}) \cdot \boldsymbol{\omega}_k$.
+    /// $\hat{\mathbf{n}} \cdot (\mathbf{v}_k + \boldsymbol{\omega}_k \times (\mathbf{p} - \mathbf{o}_k)) = \hat{\mathbf{n}} \cdot \mathbf{v}_k + ((\mathbf{p} - \mathbf{o}_k) \times \hat{\mathbf{n}}) \cdot \boldsymbol{\omega}_k$.
     #[inline]
     pub fn accumulate_point_jacobian_projection(
         &self,
@@ -254,31 +303,21 @@ impl MultiRobotModel {
         point_world: &Point3<f64>,
         normal_world: &Vector3<f64>,
         scale: f64,
-        out_grad_q: &mut [f64],
+        out_grad_v: &mut [f64],
     ) {
-        let dof = self.dof();
-        debug_assert_eq!(out_grad_q.len(), dof);
+        let nv = self.nv();
+        debug_assert_eq!(out_grad_v.len(), nv);
         let scaled_n = normal_world * scale;
 
-        for (q_idx, grad_slot) in out_grad_q.iter_mut().enumerate().take(dof) {
-            if !self.is_dof_ancestor_of_link(link, q_idx) {
+        for (v_idx, grad_slot) in out_grad_v.iter_mut().enumerate().take(nv) {
+            if !self.is_v_ancestor_of_link(link, v_idx) {
                 continue;
             }
-            let joint_id = self.actuated_joint(q_idx);
-            let joint = self.joint(joint_id);
-            let axis_w = &buf.joint_axes_world[joint_id.index()];
-
-            match joint.joint_type {
-                JointType::Fixed => {}
-                JointType::Revolute { .. } | JointType::Continuous { .. } => {
-                    let origin_w = &buf.joint_origins_world[joint_id.index()];
-                    let r = point_world - origin_w;
-                    *grad_slot += r.cross(&scaled_n).dot(axis_w);
-                }
-                JointType::Prismatic { .. } => {
-                    *grad_slot += scaled_n.dot(axis_w);
-                }
-            }
+            let lin = &buf.v_screw_linear[v_idx];
+            let ang = &buf.v_screw_angular[v_idx];
+            let origin_w = &buf.v_screw_origin[v_idx];
+            let r = point_world - origin_w;
+            *grad_slot += scaled_n.dot(lin) + r.cross(&scaled_n).dot(ang);
         }
     }
 
@@ -317,20 +356,21 @@ impl MultiRobotModel {
         damping: f64,
         buf: &mut TransformBuffer,
     ) -> Result<Configuration, KinematicsError> {
-        let dof = self.dof();
-        if q_seed.len() != dof {
+        let nq = self.nq();
+        let nv = self.nv();
+        if q_seed.len() != nq {
             return Err(KinematicsError::InvalidConfiguration(
                 RobotError::WrongDof {
-                    expected: dof,
+                    expected: nq,
                     actual: q_seed.len(),
                 },
             ));
         }
         if let Some(mask) = active_dofs {
-            if mask.len() != dof {
+            if mask.len() != nq {
                 return Err(KinematicsError::InvalidConfiguration(
                     RobotError::WrongDof {
-                        expected: dof,
+                        expected: nq,
                         actual: mask.len(),
                     },
                 ));
@@ -340,18 +380,30 @@ impl MultiRobotModel {
             return Ok(Configuration::from_slice(q_seed));
         }
 
-        let is_active = |k: usize| active_dofs.is_none_or(|m| m[k]);
+        let is_q_active = |k: usize| active_dofs.is_none_or(|m| m[k]);
+        // Map configuration-space active mask to velocity-space active mask
+        let v_active: Vec<bool> = (0..nv)
+            .map(|vi| {
+                let joint = self.joint(self.v_joint(vi));
+                match joint.q_index {
+                    Some(qi) => (0..joint.joint_type.nq()).any(|off| is_q_active(qi + off)),
+                    None => false,
+                }
+            })
+            .collect();
+
         let m = 6 * targets.len();
-        let mut q = DVector::from_column_slice(q_seed);
+        let mut q = q_seed.to_vec();
+        let mut q_next = q_seed.to_vec();
         // Clamp active initial seed DOFs into bounds (inactive DOFs remain exact `q_seed[k]`)
         for (k, lim) in self.dof_limits().iter().enumerate() {
-            if is_active(k) {
+            if is_q_active(k) {
                 q[k] = lim.position.clamp(q[k]);
             }
         }
 
         let mut err = DVector::<f64>::zeros(m);
-        let mut j_stacked = DMatrix::<f64>::zeros(m, dof);
+        let mut j_stacked = DMatrix::<f64>::zeros(m, nv);
 
         for _ in 0..max_iterations {
             self.forward_kinematics(q.as_slice(), buf)?;
@@ -372,24 +424,22 @@ impl MultiRobotModel {
                 err[row_offset + 4] = rot_err.y;
                 err[row_offset + 5] = rot_err.z;
 
-                let mut sub_j = j_stacked.view_mut((row_offset, 0), (6, dof));
+                let mut sub_j = j_stacked.view_mut((row_offset, 0), (6, nv));
                 self.geometric_jacobian(buf, target.frame, sub_j.as_view_mut())?;
-                if let Some(mask) = active_dofs {
-                    for (col, &act) in mask.iter().enumerate() {
-                        if !act {
-                            for r in 0..6 {
-                                sub_j[(r, col)] = 0.0;
-                            }
+                for (col, &act) in v_active.iter().enumerate() {
+                    if !act {
+                        for r in 0..6 {
+                            sub_j[(r, col)] = 0.0;
                         }
                     }
                 }
             }
 
             if err.norm() <= tolerance {
-                return Ok(Configuration::new(q.as_slice().to_vec()));
+                return Ok(Configuration::new(q));
             }
 
-            // Solve (J * J^T + lambda^2 * I) * y = err, dq = J^T * y
+            // Solve (J * J^T + lambda^2 * I) * y = err, dv = J^T * y
             let mut gram = &j_stacked * j_stacked.transpose();
             let lambda_sq = damping * damping;
             for r in 0..m {
@@ -399,28 +449,27 @@ impl MultiRobotModel {
                 return Err(KinematicsError::TargetUnreachable);
             };
             let y = chol.solve(&err);
-            let mut dq = j_stacked.transpose() * y;
+            let mut dv = j_stacked.transpose() * y;
 
             // Step size trust-region limiting to prevent wild jumps near singularities
             let max_step = 0.35;
-            let dq_inf = dq.amax();
-            if dq_inf > max_step {
-                dq *= max_step / dq_inf;
+            let dv_inf = dv.amax();
+            if dv_inf > max_step {
+                dv *= max_step / dv_inf;
+            }
+            for (vi, &act) in v_active.iter().enumerate() {
+                if !act {
+                    dv[vi] = 0.0;
+                }
             }
 
-            for (k, lim) in self.dof_limits().iter().enumerate() {
-                if !is_active(k) {
-                    continue;
-                }
-                q[k] += dq[k];
-                let joint = self.joint(self.actuated_joint(k));
-                if matches!(joint.joint_type, JointType::Continuous { .. }) {
-                    q[k] = (q[k] + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
-                        - std::f64::consts::PI;
-                } else {
-                    q[k] = lim.position.clamp(q[k]);
+            self.integrate_velocity(&q, dv.as_slice(), 1.0, &mut q_next);
+            for (k, &q_orig) in q_seed.iter().enumerate() {
+                if !is_q_active(k) {
+                    q_next[k] = q_orig;
                 }
             }
+            q.copy_from_slice(&q_next);
         }
 
         self.forward_kinematics(q.as_slice(), buf)?;
