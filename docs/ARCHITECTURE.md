@@ -33,10 +33,12 @@ flowchart TB
         Studio["apps/visualizer<br/>eframe/egui 0.37 + zero-copy wgpu 30 Studio<br/>WorkcellSpec / OrbitCamera / Headless CLI"]
     end
 
-    subgraph IO_Percep["I/O & Perception Crates"]
-        URDF["crates/unrust-it-urdf (Implemented)<br/>URDF / SRDF Parser + Multi-Tier SSV/Convex"]
-        IO["crates/unrust-it-io (Implemented P3C)<br/>WorldSpec + TrajectorySetSpec (TOML / JSON)"]
-        PER["crates/unrust-it-perception (4A-4B Implemented; 4C Planned)<br/>CalibrationBundle / RayLutF32 / Deskew + Doppler / SIMD Self-Filter / DynamicVoxelGrid + CV-EKF"]
+    subgraph IO_Percep["I/O, Perception & Ecosystem Crates"]
+        URDF["crates/unrust-it-urdf (Complete)<br/>URDF/SRDF + parent_link + STL/OBJ/GLTF + VHACD"]
+        IO["crates/unrust-it-io (Complete)<br/>WorldSpec + TrajectorySetSpec (TOML / JSON)"]
+        PER["crates/unrust-it-perception (Complete)<br/>CalibrationBundle / RayLutF32 / Deskew + Doppler / SIMD Self-Filter / DynamicVoxelGrid + CV-EKF"]
+        FFI["crates/unrust-it-ffi (Complete)<br/>C99/C++17 ABI (unrust_it.h) + Python ctypes"]
+        BRG["crates/unrust-it-bridge (Complete)<br/>ROS 2 / Zenoh Transport Adapter & Wire Messages"]
     end
 
     subgraph Kernel["crates/unrust-it (Core Kernel — Pure Rust, GUI/IO-Free)"]
@@ -74,8 +76,8 @@ flowchart TB
 
 | Module | Precision | Key Responsibilities & Components |
 | :--- | :---: | :--- |
-| [`robot`](../crates/unrust-it/src/robot.rs) | `f64` | Strongly typed IDs (`RobotId`, `LinkId`, `JointId`, `FrameId`, `ObstacleId`, `PayloadId`), `JointType` (`Fixed`, `Revolute`, `Continuous`, `Prismatic`), `FrameGraph`, `PlanningGroup` (with `.union()`), `AttachedPayload`, and `MultiRobotModel` with precomputed ancestor DOF bitmasks and Lipschitz lever-arm bounds $L_{i,k}$. |
-| [`kinematics`](../crates/unrust-it/src/kinematics.rs) | `f64` | Single-pass topological FK in `TransformBuffer`, analytical $6 \times N_{\text{dof}}$ `geometric_jacobian`, allocation-free screw-axis projection (`accumulate_point_jacobian_projection`), and multi-target DLS IK (`solve_ik_dls`). |
+| [`robot`](../crates/unrust-it/src/robot.rs) | `f64` | Strongly typed IDs (`RobotId`, `LinkId`, `JointId`, `FrameId`, `ObstacleId`, `PayloadId`), `JointType` (`Fixed`, `Revolute`, `Continuous`, `Prismatic`, `Planar { Holonomic \| DiffDrive \| Ackermann }`, `Floating`), `nq`/`nv` separation, `FrameGraph`, `PlanningGroup`, `AttachedPayload`, and `MultiRobotModel` with `integrate_velocity`, `configuration_velocity_diff`, ancestor masks, and Lipschitz lever-arm bounds $L_{i,k}$. |
+| [`kinematics`](../crates/unrust-it/src/kinematics.rs) | `f64` | Single-pass topological FK + per-velocity-DOF world screw columns in `TransformBuffer`, analytical $6 \times n_v$ `geometric_jacobian`, allocation-free screw-axis projection (`accumulate_point_jacobian_projection`), and multi-target DLS IK (`solve_ik_dls_masked`). |
 | [`collision`](../crates/unrust-it/src/collision.rs) | `f64` | `CollisionEnvironment` + pre-allocated `CollisionWorkspace`: Tier-1 `f64x4` `WorldSphereSoA` / `LinkCapsule`, Tier-2 `parry3d-f64` convex shapes, hardware-`CTZ` bitset `AllowedCollisionMatrix`, obstacle BVH with dynamic `set_obstacle_pose`, Lipschitz-bounded continuous checking (`is_segment_collision_free`), and `SignedDistanceWitness::compute_distance_jacobian`. |
 | [`manifold`](../crates/unrust-it/src/manifold.rs) | `f64` | `ConstraintManifold` trait and `ClosedChainGraspConstraint` with Newton-Raphson configuration projection and constraint Jacobian evaluation. |
 | [`trajectory`](../crates/unrust-it/src/trajectory.rs) | `f64` | $C^2$ `CubicSplinePath`, time-optimal `ToppraTrajectory`, and online `JerkLimitedTrajectory` under velocity/acceleration/jerk limits. |
