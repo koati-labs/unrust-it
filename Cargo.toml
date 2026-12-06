@@ -4,6 +4,8 @@ members = [
     "crates/unrust-it-urdf",
     "crates/unrust-it-io",
     "crates/unrust-it-perception",
+    "crates/unrust-it-ffi",
+    "crates/unrust-it-bridge",
     "apps/visualizer",
 ]
 resolver = "2"

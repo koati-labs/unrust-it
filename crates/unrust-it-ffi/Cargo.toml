@@ -1,0 +1,16 @@
+[package]
+name = "unrust-it-ffi"
+description = "C99/C++17 ABI and Python ctypes bindings for unrust-it industrial PLC, C++, and Python integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+nalgebra.workspace = true
+parry3d.workspace = true
+unrust-it.workspace = true
+unrust-it-urdf.workspace = true

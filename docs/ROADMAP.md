@@ -15,7 +15,7 @@ This document tracks all completed engineering phases and commits on `main`, alo
 | **2D** | Declarative scene engine, pure-`wgpu 30` 3D renderer, `egui 0.37` Studio UI, interactive inspectors | **Complete** | `556a732`, `9f8067a`, `1eff888`, `dbcf530` |
 | **3** | Core 1 kHz zero-alloc polish, `WorldScene`, `unrust-it-io` (TOML/JSON), Dual-Rate Pipeline | **Complete** | `5566be0`, `502e854`, `4bba845`, `c61a1cb` |
 | **4** | `unrust-it-perception`: Calibration ingestion, RGB-D/LiDAR/Radar self-filtering, dynamic ESDF + CV-EKF | **Complete** | `a80f551`, `89e3712`, `5225acd` |
-| **5** | Mobile manipulators (`nq`/`nv`), CAD mesh ingestion (VHACD), ROS 2 / Zenoh / Python / C ABI | **In Progress (5A & 5B Complete)** | `9694d73` |
+| **5** | Mobile manipulators (`nq`/`nv`), CAD mesh ingestion (VHACD), ROS 2 / Zenoh / Python / C ABI | **Complete** | `9694d73`, `3530a45` |
 
 ---
 
@@ -124,7 +124,7 @@ This document tracks all completed engineering phases and commits on `main`, alo
   - STL / OBJ / GLTF mesh loader with automatic convex hull & VHACD decomposition into Tier-1 spheres and Tier-2 `parry3d::ConvexPolyhedron` shapes for `<mesh filename="..."/>` URDF geometries and arbitrary workpieces.
 - **Exit Criteria**: URDF with mesh links compiles to multi-tier collision geometry and renders natively in `apps/visualizer`.
 
-#### Milestone 5C — Middleware & Foreign-Language Ecosystem
+#### Milestone 5C — Middleware & Foreign-Language Ecosystem ✅ Complete
 - **Deliverables**:
   - Thin optional transport crates (`unrust-it-ros2` / Zenoh adapters), Python bindings (`PyO3`), C ABI headers for industrial PLC/C++ integration, and criterion benchmark suite tracking latency regressions.
 - **Exit Criteria**: Documented end-to-end Python & C++ FFI examples and CI benchmark baseline.

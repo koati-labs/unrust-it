@@ -3844,6 +3844,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "unrust-it-bridge"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "parry3d-f64",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "unrust-it",
+ "unrust-it-urdf",
+]
+
+[[package]]
+name = "unrust-it-ffi"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "parry3d-f64",
+ "unrust-it",
+ "unrust-it-urdf",
+]
+
+[[package]]
 name = "unrust-it-io"
 version = "0.1.0"
 dependencies = [
