@@ -49,6 +49,14 @@ use unrust_it::{
     MultiRobotModel, PlanarDrive, PlanningGroup, RobotError, RobotId,
 };
 
+pub mod mesh;
+
+pub use mesh::{
+    decompose_mesh, load_and_decompose_mesh_file, load_gltf_bytes, load_mesh_file, load_obj_bytes,
+    load_stl_bytes, DecomposedMesh, DecompositionMode, MeshDecompositionConfig, MeshError,
+    TriangleMesh,
+};
+
 /// Errors that can occur when parsing URDF or SRDF XML descriptions.
 #[derive(Debug, Error)]
 pub enum UrdfError {
@@ -79,6 +87,8 @@ pub enum UrdfError {
     UnknownGroup(String),
     #[error("robot model error: {0}")]
     Robot(#[from] RobotError),
+    #[error("mesh loading/decomposition error: {0}")]
+    Mesh(#[from] MeshError),
 }
 
 /// Summary handle returned after loading a URDF robot into a [`MultiRobotModel`].
@@ -160,12 +170,22 @@ pub fn load_urdf_str(
     Ok((model, env, handle))
 }
 
-/// Loads a single-robot URDF file from `path` into a fresh [`MultiRobotModel`] and [`CollisionEnvironment`].
+/// Loads a single-robot URDF file from `path` into a fresh [`MultiRobotModel`] and [`CollisionEnvironment`],
+/// resolving any relative `<mesh filename="..."/>` paths against `path`'s parent directory.
 pub fn load_urdf_file(
     path: impl AsRef<std::path::Path>,
 ) -> Result<(MultiRobotModel, CollisionEnvironment, UrdfRobotHandle), UrdfError> {
-    let urdf_xml = std::fs::read_to_string(path)?;
-    load_urdf_str(&urdf_xml)
+    let mut model = MultiRobotModel::new();
+    let mut env = CollisionEnvironment::new();
+    let handle = add_urdf_file_to_scene(
+        &mut model,
+        &mut env,
+        path,
+        RobotId(0),
+        "",
+        Isometry3::identity(),
+    )?;
+    Ok((model, env, handle))
 }
 
 /// Reads a URDF XML file from `path` and mounts the robot into an existing [`MultiRobotModel`] and
@@ -192,8 +212,9 @@ pub fn add_urdf_file_to_scene_with_parent(
     parent_link: Option<LinkId>,
     mount_pose: Isometry3<f64>,
 ) -> Result<UrdfRobotHandle, UrdfError> {
+    let path = path.as_ref();
     let urdf_xml = std::fs::read_to_string(path)?;
-    add_urdf_to_scene_with_parent(
+    add_urdf_to_scene_with_options(
         model,
         env,
         &urdf_xml,
@@ -201,6 +222,8 @@ pub fn add_urdf_file_to_scene_with_parent(
         prefix,
         parent_link,
         mount_pose,
+        path.parent(),
+        &MeshDecompositionConfig::default(),
     )
 }
 
@@ -246,6 +269,33 @@ pub fn add_urdf_to_scene_with_parent(
     parent_link: Option<LinkId>,
     mount_pose: Isometry3<f64>,
 ) -> Result<UrdfRobotHandle, UrdfError> {
+    add_urdf_to_scene_with_options(
+        model,
+        env,
+        urdf_xml,
+        robot_id,
+        prefix,
+        parent_link,
+        mount_pose,
+        None,
+        &MeshDecompositionConfig::default(),
+    )
+}
+
+/// Full-featured URDF loader supporting optional parent-link mounting, relative `<mesh>` base
+/// directory resolution, and custom [`MeshDecompositionConfig`] (convex hull or VHACD).
+#[allow(clippy::too_many_arguments)]
+pub fn add_urdf_to_scene_with_options(
+    model: &mut MultiRobotModel,
+    env: &mut CollisionEnvironment,
+    urdf_xml: &str,
+    robot_id: RobotId,
+    prefix: &str,
+    parent_link: Option<LinkId>,
+    mount_pose: Isometry3<f64>,
+    mesh_base_dir: Option<&std::path::Path>,
+    mesh_config: &MeshDecompositionConfig,
+) -> Result<UrdfRobotHandle, UrdfError> {
     let doc = roxmltree::Document::parse(urdf_xml)?;
     let robot_node = doc
         .descendants()
@@ -274,14 +324,14 @@ pub fn add_urdf_to_scene_with_parent(
 
         let mut primitives = Vec::new();
         for coll_node in node.children().filter(|n| n.has_tag_name("collision")) {
-            if let Some(prim) = parse_collision_element(coll_node)? {
+            if let Some(prim) = parse_collision_element(coll_node, mesh_base_dir, mesh_config)? {
                 primitives.push(prim);
             }
         }
         // Fallback to <visual> geometry if no <collision> tag is present
         if primitives.is_empty() {
             for vis_node in node.children().filter(|n| n.has_tag_name("visual")) {
-                if let Some(prim) = parse_collision_element(vis_node)? {
+                if let Some(prim) = parse_collision_element(vis_node, mesh_base_dir, mesh_config)? {
                     primitives.push(prim);
                 }
             }
@@ -1124,6 +1174,8 @@ fn parse_joint_element(node: roxmltree::Node<'_, '_>) -> Result<ParsedUrdfJoint,
 
 fn parse_collision_element(
     coll_node: roxmltree::Node<'_, '_>,
+    mesh_base_dir: Option<&std::path::Path>,
+    mesh_config: &MeshDecompositionConfig,
 ) -> Result<Option<ParsedCollisionPrimitive>, UrdfError> {
     let Some(geom_node) = coll_node.children().find(|n| n.has_tag_name("geometry")) else {
         return Ok(None);
@@ -1263,6 +1315,53 @@ fn parse_collision_element(
             capsule: Some(LinkCapsule::new(p_a, p_b, r)),
             convex_pose: origin,
             convex_shape: SharedShape::new(Cuboid::new(ParryVector::new(hx, hy, hz))),
+        }));
+    }
+
+    if let Some(mesh_node) = geom_node.children().find(|n| n.has_tag_name("mesh")) {
+        let raw_filename = mesh_node
+            .attribute("filename")
+            .ok_or(UrdfError::MissingAttribute {
+                element: "mesh",
+                attr: "filename",
+            })?;
+        let cleaned = raw_filename
+            .strip_prefix("file://")
+            .unwrap_or(raw_filename);
+        let mesh_path = {
+            let p = std::path::Path::new(cleaned);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else if let Some(dir) = mesh_base_dir {
+                dir.join(p)
+            } else {
+                p.to_path_buf()
+            }
+        };
+
+        let mut cfg = *mesh_config;
+        if let Some(scale_str) = mesh_node.attribute("scale") {
+            let s = parse_vec3(scale_str, "mesh scale")?;
+            cfg.scale = [cfg.scale[0] * s.x, cfg.scale[1] * s.y, cfg.scale[2] * s.z];
+        }
+
+        let decomposed = load_and_decompose_mesh_file(&mesh_path, &cfg)?;
+        let spheres: Vec<BoundingSphere> = decomposed
+            .spheres
+            .iter()
+            .map(|s| BoundingSphere::new(origin.transform_point(&s.center), s.radius))
+            .collect();
+        let cap = LinkCapsule::new(
+            origin.transform_point(&decomposed.bounding_capsule.endpoint_a),
+            origin.transform_point(&decomposed.bounding_capsule.endpoint_b),
+            decomposed.bounding_capsule.radius,
+        );
+        return Ok(Some(ParsedCollisionPrimitive {
+            origin,
+            spheres,
+            capsule: Some(cap),
+            convex_pose: origin,
+            convex_shape: decomposed.to_shared_shape(),
         }));
     }
 

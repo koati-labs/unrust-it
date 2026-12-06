@@ -8,8 +8,9 @@ pub mod offscreen;
 pub use camera::OrbitCamera;
 pub use extract::{
     extract_esdf_slice, extract_render_scene, extract_render_scene_with_highlights,
-    pick_entity_along_ray, EsdfSliceData, ImportedFrameMarker, LineVertex, OverlayFlags,
-    PerceptionOverlayData, PickedEntity, RenderSceneData, SceneHighlights, SolidInstance,
+    pick_entity_along_ray, CustomMeshDraw, EsdfSliceData, ImportedFrameMarker, LineVertex,
+    OverlayFlags, PerceptionOverlayData, PickedEntity, RenderSceneData, SceneHighlights,
+    SolidInstance,
 };
 pub use offscreen::OffscreenViewport;
 
@@ -129,6 +130,9 @@ pub struct SceneRenderer {
     cube_instances: DynamicBuffer,
     cylinder_instances: DynamicBuffer,
     sphere_instances: DynamicBuffer,
+    custom_mesh_verts: DynamicBuffer,
+    custom_mesh_indices: DynamicBuffer,
+    custom_mesh_instances: DynamicBuffer,
     translucent_instances: DynamicBuffer,
     grid_lines_buf: DynamicBuffer,
     overlay_lines_buf: DynamicBuffer,
@@ -383,6 +387,24 @@ impl SceneRenderer {
             cube_instances: DynamicBuffer::new(device, "cube_inst", wgpu::BufferUsages::VERTEX, 4096),
             cylinder_instances: DynamicBuffer::new(device, "cyl_inst", wgpu::BufferUsages::VERTEX, 8192),
             sphere_instances: DynamicBuffer::new(device, "sph_inst", wgpu::BufferUsages::VERTEX, 8192),
+            custom_mesh_verts: DynamicBuffer::new(
+                device,
+                "custom_mesh_verts",
+                wgpu::BufferUsages::VERTEX,
+                16384,
+            ),
+            custom_mesh_indices: DynamicBuffer::new(
+                device,
+                "custom_mesh_indices",
+                wgpu::BufferUsages::INDEX,
+                8192,
+            ),
+            custom_mesh_instances: DynamicBuffer::new(
+                device,
+                "custom_mesh_inst",
+                wgpu::BufferUsages::VERTEX,
+                2048,
+            ),
             translucent_instances: DynamicBuffer::new(
                 device,
                 "trans_inst",
@@ -441,6 +463,28 @@ impl SceneRenderer {
             .cylinder_instances
             .upload(device, queue, &scene.cylinders);
         let n_sphs = self.sphere_instances.upload(device, queue, &scene.spheres);
+
+        // Pack custom triangulated CAD / convex hull meshes into contiguous GPU buffers
+        let mut cm_verts: Vec<VertexPN> = Vec::new();
+        let mut cm_indices: Vec<u32> = Vec::new();
+        let mut cm_instances: Vec<SolidInstance> = Vec::with_capacity(scene.custom_meshes.len());
+        let mut cm_draws: Vec<(u32, u32, i32, u32)> = Vec::with_capacity(scene.custom_meshes.len());
+        for (inst_idx, cm) in scene.custom_meshes.iter().enumerate() {
+            if cm.vertices.is_empty() || cm.indices.is_empty() {
+                continue;
+            }
+            let base_v = cm_verts.len() as i32;
+            let idx_start = cm_indices.len() as u32;
+            cm_verts.extend_from_slice(&cm.vertices);
+            cm_indices.extend_from_slice(&cm.indices);
+            cm_instances.push(cm.instance);
+            cm_draws.push((idx_start, cm.indices.len() as u32, base_v, inst_idx as u32));
+        }
+        let n_cm_verts = self.custom_mesh_verts.upload(device, queue, &cm_verts);
+        let n_cm_indices = self.custom_mesh_indices.upload(device, queue, &cm_indices);
+        let _ = self
+            .custom_mesh_instances
+            .upload(device, queue, &cm_instances);
         let n_trans = self
             .translucent_instances
             .upload(device, queue, &scene.translucent_spheres);
@@ -516,8 +560,8 @@ impl SceneRenderer {
                 pass.draw(0..n_grid, 0..1);
             }
 
-            // 2. Opaque solid geometry (links, attached tools, obstacles, 3D witness rods)
-            if n_cubes > 0 || n_cyls > 0 || n_sphs > 0 {
+            // 2. Opaque solid geometry (links, attached tools, obstacles, 3D witness rods, CAD meshes)
+            if n_cubes > 0 || n_cyls > 0 || n_sphs > 0 || (n_cm_verts > 0 && n_cm_indices > 0) {
                 pass.set_pipeline(&self.solid_opaque_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 draw_mesh_instances(&mut pass, &self.cube_mesh, &self.cube_instances.buffer, n_cubes);
@@ -533,6 +577,21 @@ impl SceneRenderer {
                     &self.sphere_instances.buffer,
                     n_sphs,
                 );
+                if n_cm_verts > 0 && n_cm_indices > 0 {
+                    pass.set_vertex_buffer(0, self.custom_mesh_verts.buffer.slice(..));
+                    pass.set_vertex_buffer(1, self.custom_mesh_instances.buffer.slice(..));
+                    pass.set_index_buffer(
+                        self.custom_mesh_indices.buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    for &(idx_start, idx_count, base_v, inst_idx) in &cm_draws {
+                        pass.draw_indexed(
+                            idx_start..(idx_start + idx_count),
+                            base_v,
+                            inst_idx..(inst_idx + 1),
+                        );
+                    }
+                }
             }
 
             // 3. 3D ESDF slice quad

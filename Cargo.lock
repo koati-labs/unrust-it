@@ -3885,6 +3885,7 @@ dependencies = [
  "nalgebra",
  "parry3d-f64",
  "roxmltree",
+ "serde_json",
  "smallvec",
  "thiserror 2.0.21",
  "unrust-it",

@@ -323,6 +323,23 @@ pub fn decompose_shape_to_spheres(
             }
             out
         }
+        TypedShape::ConvexPolyhedron(poly) => {
+            let pts = poly.points();
+            if pts.is_empty() {
+                return Vec::new();
+            }
+            let mut sum = Vector3::zeros();
+            for p in pts {
+                sum += parry_to_vector(*p);
+            }
+            let local_c = sum / (pts.len() as f64);
+            let mut max_r = 1e-4_f64;
+            for p in pts {
+                max_r = max_r.max((parry_to_vector(*p) - local_c).norm());
+            }
+            let world_c = local_pose.transform_point(&Point3::from(local_c));
+            vec![BoundingSphere::new(world_c, max_r)]
+        }
         _ => {
             let parry_pose = isometry_to_parry(local_pose);
             let aabb = shape.compute_aabb(&parry_pose);

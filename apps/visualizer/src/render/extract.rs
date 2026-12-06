@@ -1,6 +1,7 @@
 //! Extracts `parry3d` shapes, arm links, attached tools, Tier-1 spheres, signed-distance witnesses,
 //! MPPI rollout ribbons, coordinate frames, and 2D ESDF slices into GPU instance & line buffers.
 
+use crate::render::meshes::VertexPN;
 use crate::scene::{ArmTargetSpec, BuiltWorkcell, FrameSnapshot, PlaybackTrajectory, WorkcellSpec};
 use bytemuck::{Pod, Zeroable};
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
@@ -87,12 +88,21 @@ pub struct EsdfSliceData {
     pub opacity: f32,
 }
 
+/// Custom triangulated CAD / convex hull mesh rendered natively with the opaque solid shader.
+#[derive(Debug, Clone)]
+pub struct CustomMeshDraw {
+    pub vertices: Vec<VertexPN>,
+    pub indices: Vec<u32>,
+    pub instance: SolidInstance,
+}
+
 /// Complete extracted 3D scene ready for [`crate::render::SceneRenderer::render`].
 #[derive(Debug, Clone, Default)]
 pub struct RenderSceneData {
     pub cubes: Vec<SolidInstance>,
     pub cylinders: Vec<SolidInstance>,
     pub spheres: Vec<SolidInstance>,
+    pub custom_meshes: Vec<CustomMeshDraw>,
     pub translucent_spheres: Vec<SolidInstance>,
     pub grid_and_frame_lines: Vec<LineVertex>,
     pub overlay_lines: Vec<LineVertex>,
@@ -866,6 +876,13 @@ fn push_parry_shape_opaque(
                 push_parry_shape_opaque(out, &combined, sub_shape, color);
             }
         }
+        TypedShape::ConvexPolyhedron(poly) => {
+            let (pts, tris) = poly.to_trimesh();
+            push_trimesh_opaque(out, world_pose, &pts, &tris, color);
+        }
+        TypedShape::TriMesh(tm) => {
+            push_trimesh_opaque(out, world_pose, tm.vertices(), tm.indices(), color);
+        }
         _ => {
             let parry_pose = isometry_to_parry(world_pose);
             let aabb = shape.compute_aabb(&parry_pose);
@@ -907,6 +924,58 @@ fn push_cylinder_between(
         model_mat: iso_scale_to_mat4(&iso, [radius, (0.5 * len) as f32, radius]),
         color,
     });
+}
+
+fn push_trimesh_opaque(
+    out: &mut RenderSceneData,
+    world_pose: &Isometry3<f64>,
+    pts: &[parry3d::math::Vector],
+    tris: &[[u32; 3]],
+    color: [f32; 4],
+) {
+    if pts.is_empty() || tris.is_empty() {
+        return;
+    }
+    let mut vertices = Vec::with_capacity(tris.len() * 3);
+    let mut indices = Vec::with_capacity(tris.len() * 3);
+    for &[i0, i1, i2] in tris {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            pts.get(i0 as usize),
+            pts.get(i1 as usize),
+            pts.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let ab = b - a;
+        let ac = c - a;
+        let n = ab.cross(ac);
+        let n_len = n.length();
+        let nf = if n_len > 1e-9 {
+            [(n.x / n_len) as f32, (n.y / n_len) as f32, (n.z / n_len) as f32]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let base = vertices.len() as u32;
+        for p in [a, b, c] {
+            vertices.push(VertexPN {
+                pos: [p.x as f32, p.y as f32, p.z as f32],
+                normal: nf,
+            });
+        }
+        indices.push(base);
+        indices.push(base + 1);
+        indices.push(base + 2);
+    }
+    if !indices.is_empty() {
+        out.custom_meshes.push(CustomMeshDraw {
+            vertices,
+            indices,
+            instance: SolidInstance {
+                model_mat: iso_scale_to_mat4(world_pose, [1.0, 1.0, 1.0]),
+                color,
+            },
+        });
+    }
 }
 
 fn push_translucent_sphere(
@@ -1119,5 +1188,34 @@ mod tests {
         );
         // 3 line segments (6 vertices) for velocity arrow + 2 barbs
         assert_eq!(with_perc.xray_lines.len(), base.xray_lines.len() + 6);
+    }
+
+    #[test]
+    fn extract_render_scene_emits_custom_mesh_for_convex_polyhedron() {
+        let spec = preset_workcell(PresetId::ThreeArmCloseProximity);
+        let mut wc = spec.compile(1).unwrap();
+        let pts = vec![
+            parry3d::math::Vector::new(0.0, 0.0, 0.0),
+            parry3d::math::Vector::new(0.2, 0.0, 0.0),
+            parry3d::math::Vector::new(0.0, 0.2, 0.0),
+            parry3d::math::Vector::new(0.0, 0.0, 0.2),
+        ];
+        let poly = parry3d::shape::ConvexPolyhedron::from_convex_hull(&pts).unwrap();
+        let link0 = wc.model.links()[0].id;
+        wc.env.set_link_geometry(
+            link0,
+            unrust_it::LinkGeometry::from_shape(Isometry3::identity(), SharedShape::new(poly)),
+        );
+
+        let mut ws = wc.env.create_workspace(&wc.model);
+        let snap = evaluate_frame_snapshot(&wc, wc.q_start.as_slice(), &[], 5, None, &mut ws);
+        let cam = OrbitCamera::default();
+        let overlays = OverlayFlags::default();
+        let scene = extract_render_scene(&wc, &spec, &snap, None, cam.eye_position(), &overlays);
+        assert!(
+            !scene.custom_meshes.is_empty(),
+            "ConvexPolyhedron link must emit native custom_meshes triangles"
+        );
+        assert!(scene.custom_meshes[0].indices.len() >= 12);
     }
 }
