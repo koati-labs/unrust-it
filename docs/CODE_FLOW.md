@@ -13,15 +13,15 @@ This reference maps every file in the workspace and walks through the five prima
 | [`src/lib.rs`](../crates/unrust-it/src/lib.rs) | Crate documentation, module tree, public re-exports, doc quick-start | Pure Rust; `gpu` feature on by default |
 | [`src/robot.rs`](../crates/unrust-it/src/robot.rs) | IDs (`RobotId`, `LinkId`, `JointId`, `FrameId`, `ObstacleId`, `PayloadId`), `JointType`, `JointSpec`, `LinkSpec`, `FrameGraph`, `PlanningGroup`, `MultiRobotModel`, `Robot`, `KinodynamicLimits` | Immutable `Send + Sync` after construction; stores ancestor DOF bitmasks (`Vec<u64>`) & lever-arm bounds $L_{i,k}$ |
 | [`src/kinematics.rs`](../crates/unrust-it/src/kinematics.rs) | `TransformBuffer`, `MultiRobotModel::{forward_kinematics, geometric_jacobian, compute_point_and_angular_jacobian_on_link, accumulate_point_jacobian_projection, solve_ik_dls}` | Pre-allocated per-thread `TransformBuffer`; zero-alloc FK & screw projection |
-| [`src/collision.rs`](../crates/unrust-it/src/collision.rs) | `GeometryTier`, `LinkGeometry`, `WorldSphereSoA`, `LinkCapsule`, `AttachedPayload`, `AllowedCollisionMatrix`, `CollisionEnvironment`, `CollisionWorkspace`, `SignedDistanceWitness` | Hardware-`CTZ` bitset ACM, `parry3d` BVH broad-phase, `f64x4` SIMD SSV spheres, Lipschitz `is_segment_collision_free` |
-| [`src/manifold.rs`](../crates/unrust-it/src/manifold.rs) | `ConstraintManifold`, `ClosedChainGraspConstraint` | Evaluates holonomic loop closure $F(q) = \mathbf{0}$, constraint Jacobian, and Newton-Raphson projection |
-| [`src/trajectory.rs`](../crates/unrust-it/src/trajectory.rs) | `TrajectorySample`, `CubicSplinePath`, `ToppraTrajectory`, `JerkLimitedTrajectory` | $C^2$ cubic splines + velocity/accel/jerk-bounded time parameterization |
-| [`src/control.rs`](../crates/unrust-it/src/control.rs) | `ServoTarget`, `ReactiveServoConfig`, `ReactiveServoController::step` | 1 kHz differential IK + closed-chain stabilization + priority-weighted Dykstra QP-CBF + tangential curl |
-| [`src/planner.rs`](../crates/unrust-it/src/planner.rs) | `Target`, `PathPlanner`, `RrtPlanner`, `ApproachTarget`, `CoarsePlannerMode`, `TwoStagePlanConfig`, `TwoStageApproachPlanner` | Flat-arena bidirectional RRT-Connect + shortcutting, and Stage-1/Stage-2 close-proximity planner |
+| [`src/collision.rs`](../crates/unrust-it/src/collision.rs) | `GeometryTier`, `LinkGeometry`, `WorldSphereSoA`, `LinkCapsule`, `AttachedPayload`, `AllowedCollisionMatrix`, `CollisionEnvironment`, `CollisionWorkspace`, `SignedDistanceWitness` | Hardware-`CTZ` bitset ACM, `parry3d` BVH broad-phase, zero-clone obstacle contact (`closest_shapes_to_single_witness`), `f64x4` SIMD SSV spheres, Lipschitz `is_segment_collision_free` |
+| [`src/manifold.rs`](../crates/unrust-it/src/manifold.rs) | `ConstraintManifold`, `ClosedChainGraspConstraint` | Evaluates holonomic loop closure $F(q) = \mathbf{0}$, $m \times n_v$ Jacobian, and `integrate_velocity` Newton-Raphson projection |
+| [`src/trajectory.rs`](../crates/unrust-it/src/trajectory.rs) | `TrajectorySample`, `CubicSplinePath`, `ToppraTrajectory`, `JerkLimitedTrajectory` | $C^2$ cubic splines + velocity/accel/jerk-bounded time parameterization with `SO(2)` unwrapping (`from_waypoints_on_model`, `from_boundary_on_model`) |
+| [`src/control.rs`](../crates/unrust-it/src/control.rs) | `ServoTarget`, `ReactiveServoConfig`, `ReactiveServoController::step` | 1 kHz priority-weighted differential IK + closed-chain stabilization + tangential curl + bounded CBF rows + Dykstra QP-CBF with hard Ackermann steering curvature bounds |
+| [`src/planner.rs`](../crates/unrust-it/src/planner.rs) | `Target`, `PathPlanner`, `RrtPlanner`, `ApproachTarget`, `CoarsePlannerMode`, `TwoStagePlanConfig`, `TwoStageApproachPlanner` | Flat-arena bidirectional RRT-Connect + shortcutting, and Stage-1/Stage-2 close-proximity planner over `nq`/`nv` |
 | [`src/scene.rs`](../crates/unrust-it/src/scene.rs) | `WorldScene`, `ObstacleHandle`, `ObstacleOptions`, `EsdfConfig`, `SceneError` | Unified owner keeping `MultiRobotModel`, `CollisionEnvironment` BVH/rules, and dirty-region `EsdfGridF32` synchronized |
-| [`src/pipeline.rs`](../crates/unrust-it/src/pipeline.rs) | `TripleBuffer`, `SyncPipeline`, `SplitPipeline`, `RtPipelineHandle`, `PlannerHandle`, stage traits & built-ins | Deterministic single-thread runner and wait-free 1 kHz RT + background planner split |
-| [`src/batch.rs`](../crates/unrust-it/src/batch.rs) | `FlatRobotModelF32`, `EsdfGridF32`, `BatchRolloutBackend`, `CpuSimdBatchBackend`, `WgpuBatchBackend`, `GpuRobotContext`, `BatchIkSolver`, `BatchMppiOptimizer` | $B \times H$ evaluation via `wide::f32x8` + `rayon` and persistent `wgpu` storage buffers |
-| [`src/rollout.wgsl`](../crates/unrust-it/src/rollout.wgsl) | Compute shaders `fk_main` and `collision_main` (`@workgroup_size(64)`) | WebGPU-portable: strictly $\le 8$ storage buffers (`64`-link static local arrays) |
+| [`src/pipeline.rs`](../crates/unrust-it/src/pipeline.rs) | `TripleBuffer`, `SyncPipeline`, `SplitPipeline`, `RtPipelineHandle`, `PlannerHandle`, stage traits & built-ins | Deterministic single-thread runner and cache-padded wait-free 1 kHz RT + background planner split with orientation tolerances |
+| [`src/batch.rs`](../crates/unrust-it/src/batch.rs) | `FlatRobotModelF32`, `EsdfGridF32` (`sample_distance`), `BatchRolloutBackend`, `CpuSimdBatchBackend`, `WgpuBatchBackend`, `GpuRobotContext`, `ResidentGpuBatchBackend`, `BatchIkSolver`, `BatchMppiOptimizer` | Fused `SmallVec` + generic `BatchReal` (`f32`/`f32x8`) + `rayon`, generation-stamped resident GPU buffers with single-encoder staging readback |
+| [`src/rollout.wgsl`](../crates/unrust-it/src/rollout.wgsl) | Compute shaders `fk_main` and `collision_main` (`@workgroup_size(64)`) | WebGPU-portable: $\le 8$ storage buffers, `var<workgroup> wg_joints` shared topology, `128`-link arrays |
 
 ### 1.2 `crates/unrust-it-urdf` (URDF & SRDF Loader)
 
@@ -50,6 +50,22 @@ This reference maps every file in the workspace and walks through the five prima
 | [`src/observation.rs`](../crates/unrust-it-perception/src/observation.rs) | Zero-copy `SensorObservation<'a>` (`DepthU16`, `DepthF32`, `OrganizedCloud`, `LidarScan`, `RadarFrame`, `CompensatedRadarDetection`) |
 | [`src/history.rs`](../crates/unrust-it-perception/src/history.rs) | 256-slot 1 kHz `JointStateHistory`, `EgoMotionScratch`, `deskew_lidar_scan_into`, and `compensate_radar_frame_into` |
 | [`src/self_filter.rs`](../crates/unrust-it-perception/src/self_filter.rs) | 3-stage branchless `wide::f32x8` SIMD `RobotSelfFilter`, `FilteredCloudSoA`, and `PointTag::{Invalid, ObstacleHit, FreeOnlyHitRobot}` |
+| [`src/voxel_grid.rs`](../crates/unrust-it-perception/src/voxel_grid.rs) | 30 Hz `DynamicVoxelGrid` (relative `f64` epoch timestamps, ray-AABB slab DDA, stack-first zero-alloc parallel 3D EDT with `dirty` tracking) |
+| [`src/tracker.rs`](../crates/unrust-it-perception/src/tracker.rs) | Zero-alloc $O(N)$ spatial-hash `RoiClusterScratch`, `RoiCluster`, `MultiTargetCvEkf`, Doppler-gated `TrackedObstacleSnapshot` |
+| [`src/fusion.rs`](../crates/unrust-it-perception/src/fusion.rs) | `WorldFusionEngine` composing static+dynamic ESDFs and syncing tracks via `scene.batch_update` with `scene_sync_epsilon` |
+
+### 1.4b `crates/unrust-it-bridge` (ROS 2 / Zenoh Middleware Adapter)
+
+| File | Responsibility & Key Types |
+| :--- | :--- |
+| [`src/lib.rs`](../crates/unrust-it-bridge/src/lib.rs) | `TopicMap`, `TransportBackend`, `LoopbackTransport`, `BridgePerceptionIngest`, `BridgeCommandSink` (borrowed `JointStateMsgRef` serializer), and lock-free SPSC ring `RtBridgeCommandSink` + `BridgePublisherHandle` |
+
+### 1.4c `crates/unrust-it-ffi` (C ABI & Python Wrapper)
+
+| File | Responsibility & Key Types |
+| :--- | :--- |
+| [`src/lib.rs`](../crates/unrust-it-ffi/src/lib.rs) | Panic-safe `extern "C"` C99/C++17 API (`unrust_context_create`, `unrust_servo_step_joint_ref`, `unrust_solve_ik_ee`, `unrust_add_sphere_obstacle`) matching [`include/unrust_it.h`](../crates/unrust-it-ffi/include/unrust_it.h) |
+| [`python/unrust_it.py`](../crates/unrust-it-ffi/python/unrust_it.py) | `ctypes` bindings (`UnrustContext`, `solve_ik_ee`, `servo_step_joint_ref`) with Python-side length/domain checks |
 
 ### 1.5 `apps/visualizer` (Desktop Studio & Headless Exporter)
 
@@ -60,16 +76,16 @@ This reference maps every file in the workspace and walks through the five prima
 | [`src/scene/spec.rs`](../apps/visualizer/src/scene/spec.rs) | Declarative `WorkcellSpec`, `ArmSpec`, `ToolPreset`, `CustomToolSpec`, `ObstacleSpec`, `CollisionRulesSpec`, `EsdfSpec`, `PlannerSpec`, `DirtyFlags` |
 | [`src/scene/compile.rs`](../apps/visualizer/src/scene/compile.rs) | Compiles `WorkcellSpec` -> `BuiltWorkcell` (`MultiRobotModel`, `CollisionEnvironment`, `FlatRobotModelF32`, carved `EsdfGridF32`) |
 | [`src/scene/presets.rs`](../apps/visualizer/src/scene/presets.rs) | 5 built-in N-arm preset scenarios (`PresetId`) |
-| [`src/scene/eval.rs`](../apps/visualizer/src/scene/eval.rs) | Synchronizes planner execution (`run_planner_sync` -> `PlaybackTrajectory`) and zero-alloc `evaluate_frame_snapshot` |
+| [`src/scene/eval.rs`](../apps/visualizer/src/scene/eval.rs) | Cached planner execution (`GpuPlannerCache`, `run_planner_sync_cached` -> `PlaybackTrajectory`) and zero-churn `evaluate_frame_snapshot_into` |
 | [`src/scene/io_bridge.rs`](../apps/visualizer/src/scene/io_bridge.rs) | Bidirectional `WorkcellSpec <-> WorldSpec`, `resolve_trajectory_set_for_workcell`, `build_imported_frame_markers`, `sample_trajectory_set_for_workcell`, and masked IK + QP-CBF `evaluate_imported_trajectory_set` |
-| [`src/worker.rs`](../apps/visualizer/src/worker.rs) | Background `PlannerWorker` thread with atomic latest-generation coalescing & cancellation |
+| [`src/worker.rs`](../apps/visualizer/src/worker.rs) | Background `PlannerWorker` thread with atomic latest-generation coalescing, cancellation, and persisted `GpuPlannerCache` |
 | [`src/plots.rs`](../apps/visualizer/src/plots.rs) | CPU RGBA8 time-series chart rasterizers (`min clearance`, `tool clearance`, `pose error`, `joint velocities`) |
-| [`src/render/mod.rs`](../apps/visualizer/src/render/mod.rs) | Pure-`wgpu 30` `SceneRenderer` (4x MSAA, depth pass, instanced `solid.wgsl`, `lines.wgsl`, `esdf_slice.wgsl`) |
-| [`src/render/extract.rs`](../apps/visualizer/src/render/extract.rs) | Extracts instanced `RenderSceneData`, `pick_entity_along_ray`, `SceneHighlights`, and ESDF 2D heatmap slices |
+| [`src/render/mod.rs`](../apps/visualizer/src/render/mod.rs) | Pure-`wgpu 30` `SceneRenderer` (4x MSAA, depth pass, dirty-tracked `CameraUniform`, static CAD mesh buffer cache, `solid.wgsl`, `lines.wgsl`, `esdf_slice.wgsl`) |
+| [`src/render/extract.rs`](../apps/visualizer/src/render/extract.rs) | In-place `extract_render_scene_with_highlights_into`, cached CAD tessellation (`CustomMeshDraw`), `pick_entity_along_ray`, `SceneHighlights`, and ESDF 2D slices |
 | [`src/render/camera.rs`](../apps/visualizer/src/render/camera.rs) & [`meshes.rs`](../apps/visualizer/src/render/meshes.rs) | Z-up `OrbitCamera` (`screen_ray` + view/proj) and unit sphere/box/cylinder/capsule/cone/rod meshes |
 | [`src/render/offscreen.rs`](../apps/visualizer/src/render/offscreen.rs) | `OffscreenViewport` rendering `wgpu 30` scenes to RGBA8 buffers for headless CI tests |
 | [`src/gui/viewport.rs`](../apps/visualizer/src/gui/viewport.rs) | `GpuViewportBridge`: zero-copy `egui-wgpu 0.37` (`Rgba8Unorm` `register_native_texture` / `update_egui_texture_from_wgpu_texture`) presentation bridge |
-| [`src/gui/state.rs`](../apps/visualizer/src/gui/state.rs) | Direct-ownership `StudioState` holding `WorkcellSpec`, `PlannerWorker`, debounced replanning, playback timers, 3D ray picking, ACM filtering, and `Targets & IK` preview |
+| [`src/gui/state.rs`](../apps/visualizer/src/gui/state.rs) | Direct-ownership `StudioState` with in-place `FrameSnapshot`/`RenderSceneData` reuse, integer-keyed ACM live-distance lookups, `PlannerWorker`, debounced replanning, and 3D ray picking |
 | [`src/gui/panels/`](../apps/visualizer/src/gui/panels/mod.rs) & [`src/gui/mod.rs`](../apps/visualizer/src/gui/mod.rs) | `eframe::App` shell (`top_toolbar`, `scene_panel`, `viewport_panel`, `acm_panel`, `planner_panel`, `timeline_dock` with `egui_plot 0.38`) |
 
 ---
@@ -156,8 +172,8 @@ flowchart LR
     COST --> MPPI["BatchMppiOptimizer::optimize(_with_trace)<br/>Pose Cost + Smoothness + Collision -> Softmax Update"]
 ```
 
-- **SIMD Path (`CpuSimdBatchBackend`)**: Processes chunks of `8` batch elements concurrently across `rayon` threads using `wide::f32x8` (`fk_8_wide`), falling back to scalar for tail elements (`< 8`).
-- **GPU Path (`WgpuBatchBackend` / `GpuRobotContext`)**: Dispatches `@compute @workgroup_size(64)` `fk_main` then `collision_main` across at most `8` storage/uniform bindings. Trilinearly interpolates `EsdfGridF32`, evaluates smooth quadratic-hinge clearance penalties respecting per-sphere/per-pair `esdf_margin`, `esdf_activation`, and `combined_radius`, and returns pose/cost arrays for `BatchIkSolver` or `BatchMppiOptimizer`.
+- **SIMD Path (`CpuSimdBatchBackend`)**: Evaluates `8`-state chunks in parallel via `rayon` using stack `SmallVec` + generic `BatchReal` (`f32`/`f32x8`) math (`fk_links_generic`), fusing sphere transforms and `EsdfGridF32::sample_distance` inside `collision_cost_batch_f32` without heap-allocating `world_spheres` or `ee_poses`.
+- **GPU Path (`WgpuBatchBackend` / `GpuRobotContext`)**: Cooperatively caches topology into `var<workgroup> wg_joints: array<FlatJoint, 128>` in `fk_main`, dispatches `collision_main` (`@workgroup_size(64)` across $\le 8$ bindings), and coalesces staging readbacks into a single `CommandEncoder` mapped via atomic `Thread::unpark`.
 
 ---
 
@@ -172,9 +188,9 @@ sequenceDiagram
 
     UI->>ST: Mutate WorkcellSpec + schedule_debounced(85 ms)
     ST->>WRK: Submit WorkerCommand (gen = N)
-    WRK->>WRK: Coalesce stale gens -> WorkcellSpec::compile() -> run_planner_sync()
+    WRK->>WRK: Coalesce stale gens -> WorkcellSpec::compile() -> run_planner_sync_cached()
     WRK-->>UI: ctx.request_repaint() -> drain_worker_events()
-    ST->>ST: evaluate_frame_snapshot() + build_scene_highlights() -> extract_render_scene_with_highlights()
+    ST->>ST: evaluate_frame_snapshot_into() -> extract_render_scene_with_highlights_into()
     UI->>GPU: GpuViewportBridge::ensure_rendered() (when viewport_dirty)
     GPU->>GPU: 4x MSAA Render -> resident Rgba8Unorm Texture (register/update native texture)
     GPU-->>UI: ui.painter().image(TextureId) + interactive egui_plot charts
@@ -182,7 +198,7 @@ sequenceDiagram
 
 1. Immediate-mode UI panels (`top_toolbar`, `scene_panel`, `acm_panel`, `planner_panel`) mutate `StudioState.spec` directly and bump an atomic generation counter on `PlannerWorker`.
 2. Rapid slider drags debounce at `85 ms`; the background thread drops any superseded generation before executing expensive `BuiltWorkcell` compilation or planning.
-3. On completion (`WorkerEvent::PlanReady`), `StudioState` updates `trajectory`, computes `RenderSceneData` via `extract_render_scene_with_highlights`, and sets `viewport_dirty = true` while `timeline_dock` renders 4 interactive `egui_plot 0.38` charts.
+3. On completion (`WorkerEvent::PlanReady`), `StudioState` updates `trajectory`, updates `RenderSceneData` in place via `evaluate_frame_snapshot_into` + `extract_render_scene_with_highlights_into`, and sets `viewport_dirty = true` while `timeline_dock` renders 4 interactive `egui_plot 0.38` charts. `SceneRenderer` caches static CAD mesh geometry hashes and dirty-checks `CameraUniform`.
 4. Double-clicking in `viewport_panel` invokes `StudioState::pick_ray(nx, ny)`, raycasting against live poses and synchronizing Scene Tree selection and obstacle/tool inspectors. Clicking any ACM cell calls `StudioState::select_acm_pair()` + `refresh_pose_and_scene()` to highlight the pair in 3D with a cyan witness rod.
 
 ---
@@ -205,4 +221,4 @@ flowchart LR
 
 1. **Background Cycle (Planner Thread or Synchronous Step)**: Runs `PerceptionIngest::ingest(&mut scene, time_s)` and checks `TrajectoryMonitor::check_horizon` over `[world_time_s, world_time_s + lookahead_s]` in `GeometryTier::Convex`.
 2. **Invalidation & Replan**: Whenever no trajectory exists or `HorizonStatus::Invalidated` fires (e.g., an obstacle added via `PlannerHandle::mutate_scene` or perception blocks the lookahead corridor), `GlobalPlannerStage::plan_waypoints` + `TimeParameterizerStage::parameterize` generate a collision-free `ActiveTrajectory` starting at the latest RT state and publish `(ActiveTrajectory, CollisionEnvironment)` atomically into `TripleBufferProducer<RtControlPacket>`.
-3. **1 kHz Hard-RT Tick (`RtPipelineHandle::tick`)**: Swaps `TripleBufferConsumer` with an atomic `u8` operation (zero allocations, zero drops), evaluates `sample_into`, runs `ReactiveSafetyFilter::filter` (`ReactiveServoController::step_joint_reference`), calls `CommandSink::send_command`, integrates optional plant state, and writes `RtTelemetrySnapshot` back in place via `copy_from_slice`.
+3. **1 kHz Hard-RT Tick (`RtPipelineHandle::tick`)**: Swaps the cache-padded `TripleBufferConsumer` with an atomic `u8` operation (zero allocations, zero drops), evaluates `sample_into`, normalizes and converts $\dot{q}_{\text{ref}}$ via `qdot_to_velocity`, runs `ReactiveSafetyFilter::filter` (`ReactiveServoController::step_joint_reference`), calls `CommandSink::send_command`, integrates optional plant state via `integrate_velocity`, and writes `RtTelemetrySnapshot` back in place via `copy_from_slice`.

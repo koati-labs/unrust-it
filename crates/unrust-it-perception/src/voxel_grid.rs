@@ -89,6 +89,9 @@ pub struct DynamicVoxelGrid {
     /// Pre-allocated intermediate squared-distance buffers for separable 3D EDT.
     edt_x: Vec<f32>,
     edt_xy: Vec<f32>,
+    edt_y_major: Vec<f32>,
+    dirty: bool,
+    last_esdf_generation: u64,
 }
 
 impl DynamicVoxelGrid {
@@ -115,6 +118,9 @@ impl DynamicVoxelGrid {
             current_stamp: 0,
             edt_x: vec![INF_SQ; total],
             edt_xy: vec![INF_SQ; total],
+            edt_y_major: vec![0.0; total],
+            dirty: true,
+            last_esdf_generation: 0,
         })
     }
 
@@ -131,6 +137,7 @@ impl DynamicVoxelGrid {
         self.last_hit_s.fill(f32::NEG_INFINITY);
         self.ray_stamp.fill(0);
         self.current_stamp = 0;
+        self.dirty = true;
     }
 
     #[inline]
@@ -256,6 +263,9 @@ impl DynamicVoxelGrid {
                 }
             }
         }
+        if cloud.len > 0 {
+            self.dirty = true;
+        }
     }
 
     /// Integrates ego-motion compensated mmWave Radar detections as velocity-swept predictive
@@ -327,6 +337,7 @@ impl DynamicVoxelGrid {
                             self.log_odds[idx] =
                                 self.log_odds[idx].saturating_add(hit_delta).min(max_lo);
                             self.last_hit_s[idx] = ts;
+                            self.dirty = true;
                         }
                     }
                 }
@@ -345,26 +356,40 @@ impl DynamicVoxelGrid {
         let now = (now_s - epoch) as f32;
         let ttl = self.config.ttl_s as f32;
         let thresh = self.config.occ_threshold;
+        let mut any_decayed = false;
         for (lo, ts) in self.log_odds.iter_mut().zip(self.last_hit_s.iter_mut()) {
             if *lo >= thresh && ts.is_finite() && (now - *ts) > ttl {
                 *lo = 0;
                 *ts = f32::NEG_INFINITY;
+                any_decayed = true;
             }
+        }
+        if any_decayed {
+            self.dirty = true;
         }
     }
 
     /// Computes an exact 3D Euclidean Signed Distance Field from currently occupied dynamic voxels
-    /// into `out_dyn_esdf` using parallel separable Felzenszwalb-Huttenlocher 3D EDT.
+    /// into `out_dyn_esdf` using zero-allocation parallel separable Felzenszwalb-Huttenlocher 3D EDT.
     pub fn compute_dynamic_esdf_into(
         &mut self,
         out_dyn_esdf: &mut EsdfGridF32,
     ) -> Result<(), PerceptionError> {
+        const EDT_STACK_MAX: usize = 128;
+
         let [nx, ny, nz] = self.config.dims;
         if out_dyn_esdf.dims != self.config.dims {
             return Err(PerceptionError::InvalidParameter(
                 "output EsdfGridF32 dimensions do not match DynamicVoxelGrid",
             ));
         }
+        if !self.dirty
+            && self.last_esdf_generation != 0
+            && out_dyn_esdf.generation == self.last_esdf_generation
+        {
+            return Ok(());
+        }
+
         out_dyn_esdf.origin = self.config.origin;
         out_dyn_esdf.voxel_size = self.config.voxel_size;
         out_dyn_esdf.inv_voxel_size = self.inv_voxel_size;
@@ -377,6 +402,8 @@ impl DynamicVoxelGrid {
         if !self.log_odds.iter().any(|&v| v >= thresh) {
             out_dyn_esdf.distances.fill(trunc);
             out_dyn_esdf.bump_generation();
+            self.dirty = false;
+            self.last_esdf_generation = out_dyn_esdf.generation;
             return Ok(());
         }
 
@@ -387,15 +414,27 @@ impl DynamicVoxelGrid {
             .enumerate()
             .for_each(|(row_idx, dst_row)| {
                 let src_row = &log_odds[row_idx * nx..(row_idx + 1) * nx];
-                let mut f = vec![INF_SQ; nx];
-                for x in 0..nx {
-                    if src_row[x] >= thresh {
-                        f[x] = 0.0;
+                if nx <= EDT_STACK_MAX {
+                    let mut f = [INF_SQ; EDT_STACK_MAX];
+                    for x in 0..nx {
+                        if src_row[x] >= thresh {
+                            f[x] = 0.0;
+                        }
                     }
+                    let mut v = [0_usize; EDT_STACK_MAX];
+                    let mut z = [0.0_f32; EDT_STACK_MAX + 1];
+                    edt_1d(&f[..nx], dst_row, &mut v[..nx], &mut z[..=nx]);
+                } else {
+                    let mut f = vec![INF_SQ; nx];
+                    for x in 0..nx {
+                        if src_row[x] >= thresh {
+                            f[x] = 0.0;
+                        }
+                    }
+                    let mut v = vec![0_usize; nx];
+                    let mut z = vec![0.0_f32; nx + 1];
+                    edt_1d(&f, dst_row, &mut v, &mut z);
                 }
-                let mut v = vec![0_usize; nx];
-                let mut z = vec![0.0_f32; nx + 1];
-                edt_1d(&f, dst_row, &mut v, &mut z);
             });
 
         // Pass 2: 1D EDT along Y (parallelized per iz slice)
@@ -406,41 +445,75 @@ impl DynamicVoxelGrid {
             .enumerate()
             .for_each(|(iz, dst_slice)| {
                 let src_slice = &edt_x[iz * stride_z..(iz + 1) * stride_z];
-                let mut f = vec![0.0_f32; ny];
-                let mut d = vec![0.0_f32; ny];
-                let mut v = vec![0_usize; ny];
-                let mut z = vec![0.0_f32; ny + 1];
-                for ix in 0..nx {
-                    for iy in 0..ny {
-                        f[iy] = src_slice[iy * nx + ix];
+                if ny <= EDT_STACK_MAX {
+                    let mut f = [0.0_f32; EDT_STACK_MAX];
+                    let mut d = [0.0_f32; EDT_STACK_MAX];
+                    let mut v = [0_usize; EDT_STACK_MAX];
+                    let mut z = [0.0_f32; EDT_STACK_MAX + 1];
+                    for ix in 0..nx {
+                        for iy in 0..ny {
+                            f[iy] = src_slice[iy * nx + ix];
+                        }
+                        edt_1d(&f[..ny], &mut d[..ny], &mut v[..ny], &mut z[..=ny]);
+                        for iy in 0..ny {
+                            dst_slice[iy * nx + ix] = d[iy];
+                        }
                     }
-                    edt_1d(&f, &mut d, &mut v, &mut z);
-                    for iy in 0..ny {
-                        dst_slice[iy * nx + ix] = d[iy];
+                } else {
+                    let mut f = vec![0.0_f32; ny];
+                    let mut d = vec![0.0_f32; ny];
+                    let mut v = vec![0_usize; ny];
+                    let mut z = vec![0.0_f32; ny + 1];
+                    for ix in 0..nx {
+                        for iy in 0..ny {
+                            f[iy] = src_slice[iy * nx + ix];
+                        }
+                        edt_1d(&f, &mut d, &mut v, &mut z);
+                        for iy in 0..ny {
+                            dst_slice[iy * nx + ix] = d[iy];
+                        }
                     }
                 }
             });
 
-        // Pass 3: 1D EDT along Z + convert squared voxel units to signed meters
+        // Pass 3: 1D EDT along Z into pre-allocated `self.edt_y_major`
         let edt_xy = &self.edt_xy;
         let cols_per_y = nx * nz;
-        let mut y_major = vec![0.0_f32; ny * cols_per_y];
+        let mut y_major = std::mem::take(&mut self.edt_y_major);
+        y_major.resize(ny * cols_per_y, 0.0);
         y_major
             .par_chunks_mut(cols_per_y)
             .enumerate()
             .for_each(|(iy, dst_y)| {
-                let mut f = vec![0.0_f32; nz];
-                let mut d = vec![0.0_f32; nz];
-                let mut v = vec![0_usize; nz];
-                let mut z = vec![0.0_f32; nz + 1];
-                for ix in 0..nx {
-                    for iz in 0..nz {
-                        f[iz] = edt_xy[iz * stride_z + iy * nx + ix];
+                if nz <= EDT_STACK_MAX {
+                    let mut f = [0.0_f32; EDT_STACK_MAX];
+                    let mut d = [0.0_f32; EDT_STACK_MAX];
+                    let mut v = [0_usize; EDT_STACK_MAX];
+                    let mut z = [0.0_f32; EDT_STACK_MAX + 1];
+                    for ix in 0..nx {
+                        for iz in 0..nz {
+                            f[iz] = edt_xy[iz * stride_z + iy * nx + ix];
+                        }
+                        edt_1d(&f[..nz], &mut d[..nz], &mut v[..nz], &mut z[..=nz]);
+                        for iz in 0..nz {
+                            let dist_m = (d[iz].sqrt() * vs - 0.5 * vs).clamp(-0.5 * vs, trunc);
+                            dst_y[iz * nx + ix] = dist_m;
+                        }
                     }
-                    edt_1d(&f, &mut d, &mut v, &mut z);
-                    for iz in 0..nz {
-                        let dist_m = (d[iz].sqrt() * vs - 0.5 * vs).clamp(-0.5 * vs, trunc);
-                        dst_y[iz * nx + ix] = dist_m;
+                } else {
+                    let mut f = vec![0.0_f32; nz];
+                    let mut d = vec![0.0_f32; nz];
+                    let mut v = vec![0_usize; nz];
+                    let mut z = vec![0.0_f32; nz + 1];
+                    for ix in 0..nx {
+                        for iz in 0..nz {
+                            f[iz] = edt_xy[iz * stride_z + iy * nx + ix];
+                        }
+                        edt_1d(&f, &mut d, &mut v, &mut z);
+                        for iz in 0..nz {
+                            let dist_m = (d[iz].sqrt() * vs - 0.5 * vs).clamp(-0.5 * vs, trunc);
+                            dst_y[iz * nx + ix] = dist_m;
+                        }
                     }
                 }
             });
@@ -456,7 +529,10 @@ impl DynamicVoxelGrid {
                     dst_slice[iy * nx..(iy + 1) * nx].copy_from_slice(src_row);
                 }
             });
+        self.edt_y_major = y_major;
         out_dyn_esdf.bump_generation();
+        self.dirty = false;
+        self.last_esdf_generation = out_dyn_esdf.generation;
 
         Ok(())
     }

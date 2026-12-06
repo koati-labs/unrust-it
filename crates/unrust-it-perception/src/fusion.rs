@@ -48,6 +48,13 @@ impl Default for WorldFusionConfig {
 /// - **1 kHz `f64` layer**: near-field ROI clustering (≤ 48 convex primitives) + 6-state CV-EKF
 ///   multi-target tracker published via a wait-free SPSC [`TripleBuffer`] and synced into
 ///   [`WorldScene`] with linear velocities for velocity-compensated CBF avoidance.
+struct SyncedTrackState {
+    handle: ObstacleHandle,
+    position: [f64; 3],
+    velocity: [f64; 3],
+    radius: f64,
+}
+
 pub struct WorldFusionEngine {
     /// Fusion configuration.
     pub config: WorldFusionConfig,
@@ -59,7 +66,7 @@ pub struct WorldFusionEngine {
     tracker: MultiTargetCvEkf,
     snapshot_producer: TripleBufferProducer<TrackedObstacleSnapshot>,
     latest_snapshot: TrackedObstacleSnapshot,
-    synced_handles: HashMap<u32, ObstacleHandle>,
+    synced_tracks: HashMap<u32, SyncedTrackState>,
     stale_ids_scratch: Vec<u32>,
 }
 
@@ -91,7 +98,7 @@ impl WorldFusionEngine {
             tracker: MultiTargetCvEkf::new(config.ekf),
             snapshot_producer,
             latest_snapshot: TrackedObstacleSnapshot::default(),
-            synced_handles: HashMap::with_capacity(MAX_TRACKED_OBSTACLES),
+            synced_tracks: HashMap::with_capacity(MAX_TRACKED_OBSTACLES),
             stale_ids_scratch: Vec::with_capacity(MAX_TRACKED_OBSTACLES),
         };
         Ok((engine, snapshot_consumer))
@@ -193,51 +200,88 @@ impl WorldFusionEngine {
         &mut self,
         scene: &mut WorldScene,
     ) -> Result<bool, unrust_it::SceneError> {
-        let mut changed = false;
         let snapshot = self.latest_snapshot;
         let active = snapshot.as_slice();
+        let eps = self.config.scene_sync_epsilon.max(0.0);
+        let eps_sq = eps * eps;
+        let synced_tracks = &mut self.synced_tracks;
+        let stale_ids = &mut self.stale_ids_scratch;
 
-        // Remove expired tracks from WorldScene
-        self.stale_ids_scratch.clear();
-        for &track_id in self.synced_handles.keys() {
-            if !active.iter().any(|o| o.track_id == track_id) {
-                self.stale_ids_scratch.push(track_id);
+        scene.batch_update(|scene| -> Result<bool, unrust_it::SceneError> {
+            let mut changed = false;
+
+            // Remove expired tracks from WorldScene
+            stale_ids.clear();
+            for &track_id in synced_tracks.keys() {
+                if !active.iter().any(|o| o.track_id == track_id) {
+                    stale_ids.push(track_id);
+                }
             }
-        }
-        for stale_id in self.stale_ids_scratch.drain(..) {
-            if let Some(handle) = self.synced_handles.remove(&stale_id) {
-                let _ = scene.remove_obstacle(handle);
+            for stale_id in stale_ids.drain(..) {
+                if let Some(prev) = synced_tracks.remove(&stale_id) {
+                    let _ = scene.remove_obstacle(prev.handle);
+                    changed = true;
+                }
+            }
+
+            // Upsert active tracks with position, radius, and EKF linear velocity
+            for obs in active {
+                let rad = obs.radius.max(1e-3);
+                if let Some(prev) = synced_tracks.get_mut(&obs.track_id) {
+                    if scene.contains_handle(prev.handle) {
+                        let dp_sq = (obs.position[0] - prev.position[0]).powi(2)
+                            + (obs.position[1] - prev.position[1]).powi(2)
+                            + (obs.position[2] - prev.position[2]).powi(2);
+                        let dv_sq = (obs.velocity[0] - prev.velocity[0]).powi(2)
+                            + (obs.velocity[1] - prev.velocity[1]).powi(2)
+                            + (obs.velocity[2] - prev.velocity[2]).powi(2);
+                        let dr = (rad - prev.radius).abs();
+                        if dp_sq <= eps_sq && dv_sq <= eps_sq && dr <= eps {
+                            continue;
+                        }
+
+                        let pose =
+                            Isometry3::translation(obs.position[0], obs.position[1], obs.position[2]);
+                        let vel = Vector3::new(obs.velocity[0], obs.velocity[1], obs.velocity[2]);
+                        if dr > 1e-4 {
+                            scene.update_obstacle(prev.handle, SharedShape::ball(rad), pose)?;
+                            prev.radius = rad;
+                        } else {
+                            scene.update_obstacle_pose(prev.handle, pose)?;
+                        }
+                        scene.set_obstacle_velocity(prev.handle, vel)?;
+                        prev.position = obs.position;
+                        prev.velocity = obs.velocity;
+                        changed = true;
+                        continue;
+                    }
+                    synced_tracks.remove(&obs.track_id);
+                }
+
+                let pose =
+                    Isometry3::translation(obs.position[0], obs.position[1], obs.position[2]);
+                let vel = Vector3::new(obs.velocity[0], obs.velocity[1], obs.velocity[2]);
+                let shape = SharedShape::ball(rad);
+                let name = format!("__dyn_track_{}", obs.track_id);
+                let opts = ObstacleOptions {
+                    carve_esdf: false,
+                    ..ObstacleOptions::default()
+                };
+                let handle = scene.add_obstacle_with_options(name, shape, pose, opts)?;
+                scene.set_obstacle_velocity(handle, vel)?;
+                synced_tracks.insert(
+                    obs.track_id,
+                    SyncedTrackState {
+                        handle,
+                        position: obs.position,
+                        velocity: obs.velocity,
+                        radius: rad,
+                    },
+                );
                 changed = true;
             }
-        }
 
-        // Upsert active tracks with position, radius, and EKF linear velocity
-        for obs in active {
-            let pose = Isometry3::translation(obs.position[0], obs.position[1], obs.position[2]);
-            let vel = Vector3::new(obs.velocity[0], obs.velocity[1], obs.velocity[2]);
-            let shape = SharedShape::ball(obs.radius.max(1e-3));
-
-            if let Some(&handle) = self.synced_handles.get(&obs.track_id) {
-                if scene.contains_handle(handle) {
-                    scene.update_obstacle(handle, shape, pose)?;
-                    scene.set_obstacle_velocity(handle, vel)?;
-                    changed = true;
-                    continue;
-                }
-                self.synced_handles.remove(&obs.track_id);
-            }
-
-            let name = format!("__dyn_track_{}", obs.track_id);
-            let opts = ObstacleOptions {
-                carve_esdf: false,
-                ..ObstacleOptions::default()
-            };
-            let handle = scene.add_obstacle_with_options(name, shape, pose, opts)?;
-            scene.set_obstacle_velocity(handle, vel)?;
-            self.synced_handles.insert(obs.track_id, handle);
-            changed = true;
-        }
-
-        Ok(changed)
+            Ok(changed)
+        })
     }
 }

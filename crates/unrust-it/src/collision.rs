@@ -1106,19 +1106,37 @@ impl CollisionWorkspace {
             .map(|p| p.geometry.local_spheres.len())
             .sum();
         let total_spheres = link_spheres + payload_spheres;
+        let payload_cap = num_payloads.max(16);
+        let sphere_cap = (total_spheres + 64).max(128);
+
+        let mut payload_poses = Vec::with_capacity(payload_cap);
+        payload_poses.resize(num_payloads, Isometry3::identity());
+        let mut payload_aabbs = Vec::with_capacity(payload_cap);
+        payload_aabbs.resize(num_payloads, Aabb::new_invalid());
+        let mut payload_ranges = Vec::with_capacity(payload_cap);
+        payload_ranges.resize(num_payloads, 0..0);
+
+        let mut cx = Vec::with_capacity(sphere_cap);
+        cx.resize(total_spheres, 0.0);
+        let mut cy = Vec::with_capacity(sphere_cap);
+        cy.resize(total_spheres, 0.0);
+        let mut cz = Vec::with_capacity(sphere_cap);
+        cz.resize(total_spheres, 0.0);
+        let mut radius = Vec::with_capacity(sphere_cap);
+        radius.resize(total_spheres, 0.0);
 
         Self {
             transforms: model.create_transform_buffer(),
             link_aabbs: vec![Aabb::new_invalid(); num_links],
-            payload_poses: vec![Isometry3::identity(); num_payloads],
-            payload_aabbs: vec![Aabb::new_invalid(); num_payloads],
+            payload_poses,
+            payload_aabbs,
             world_spheres: WorldSphereSoA {
-                cx: vec![0.0; total_spheres],
-                cy: vec![0.0; total_spheres],
-                cz: vec![0.0; total_spheres],
-                radius: vec![0.0; total_spheres],
+                cx,
+                cy,
+                cz,
+                radius,
                 link_ranges: vec![0..0; num_links],
-                payload_ranges: vec![0..0; num_payloads],
+                payload_ranges,
             },
             scratch_q: vec![0.0; model.dof()],
         }
@@ -2689,12 +2707,11 @@ impl CollisionEnvironment {
                         continue;
                     }
                     let obs = &self.obstacles[obs_id.0 as usize];
-                    let obs_slice = [(Isometry3::identity(), obs.shape.clone())];
-                    if let Some((dist, p_a, p_b, normal)) = Self::closest_shapes_witness(
+                    if let Some((dist, p_a, p_b, normal)) = Self::closest_shapes_to_single_witness(
                         link_pose,
                         &geom.convex_shapes,
                         &obs.pose,
-                        &obs_slice,
+                        obs.shape.as_ref(),
                         cutoff_distance,
                     ) {
                         out_witnesses.push(SignedDistanceWitness {
@@ -2742,12 +2759,11 @@ impl CollisionEnvironment {
                             cutoff_distance,
                         )
                     } else {
-                        let obs_slice = [(Isometry3::identity(), obs.shape.clone())];
-                        Self::closest_shapes_witness(
+                        Self::closest_shapes_to_single_witness(
                             payload_pose,
                             &payload.geometry.convex_shapes,
                             &obs.pose,
-                            &obs_slice,
+                            obs.shape.as_ref(),
                             cutoff_distance,
                         )
                     };
@@ -2924,6 +2940,29 @@ impl CollisionEnvironment {
         false
     }
 
+    fn update_best_contact(
+        pa: &parry3d::math::Pose,
+        shape_a: &dyn parry3d::shape::Shape,
+        pb: &parry3d::math::Pose,
+        shape_b: &dyn parry3d::shape::Shape,
+        cutoff: f64,
+        best: &mut Option<ShapeWitness>,
+    ) {
+        if let Ok(Some(contact)) =
+            parry3d::query::contact(pa, shape_a, pb, shape_b, cutoff.max(0.0))
+        {
+            let dist = contact.dist;
+            if dist <= cutoff && best.as_ref().is_none_or(|b| dist < b.0) {
+                // In parry3d, `contact.normal1` points from shape 1 (A) toward shape 2 (B).
+                // Therefore the gradient of distance w.r.t. A (pointing from B toward A) is `-normal1`.
+                let p_a = parry_to_point(contact.point1);
+                let p_b = parry_to_point(contact.point2);
+                let n1 = parry_to_vector(contact.normal1);
+                *best = Some((dist, p_a, p_b, -n1));
+            }
+        }
+    }
+
     fn closest_shapes_witness(
         pose_a: &Isometry3<f64>,
         shapes_a: &[(Isometry3<f64>, SharedShape)],
@@ -2937,25 +2976,32 @@ impl CollisionEnvironment {
             let pa = isometry_to_parry(&(pose_a * off_a));
             for (off_b, shape_b) in shapes_b {
                 let pb = isometry_to_parry(&(pose_b * off_b));
-                if let Ok(Some(contact)) = parry3d::query::contact(
+                Self::update_best_contact(
                     &pa,
                     shape_a.as_ref(),
                     &pb,
                     shape_b.as_ref(),
-                    cutoff.max(0.0),
-                ) {
-                    let dist = contact.dist;
-                    if dist <= cutoff && best.as_ref().is_none_or(|b| dist < b.0) {
-                        // In parry3d, `contact.normal1` points from shape 1 (A) toward shape 2 (B).
-                        // Therefore the gradient of distance w.r.t. A (pointing from B toward A) is `-normal1`.
-                        let p_a = parry_to_point(contact.point1);
-                        let p_b = parry_to_point(contact.point2);
-                        let n1 = parry_to_vector(contact.normal1);
-                        let normal_b_to_a = -n1;
-                        best = Some((dist, p_a, p_b, normal_b_to_a));
-                    }
-                }
+                    cutoff,
+                    &mut best,
+                );
             }
+        }
+        best
+    }
+
+    fn closest_shapes_to_single_witness(
+        pose_a: &Isometry3<f64>,
+        shapes_a: &[(Isometry3<f64>, SharedShape)],
+        pose_b: &Isometry3<f64>,
+        shape_b: &dyn parry3d::shape::Shape,
+        cutoff: f64,
+    ) -> Option<ShapeWitness> {
+        let mut best: Option<ShapeWitness> = None;
+        let pb = isometry_to_parry(pose_b);
+
+        for (off_a, shape_a) in shapes_a {
+            let pa = isometry_to_parry(&(pose_a * off_a));
+            Self::update_best_contact(&pa, shape_a.as_ref(), &pb, shape_b, cutoff, &mut best);
         }
         best
     }

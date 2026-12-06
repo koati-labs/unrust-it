@@ -4,13 +4,16 @@ use parry3d::shape::{Ball, SharedShape};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::f64::consts::PI;
-use unrust_it::{AttachedPayload, CollisionEnvironment, LinkGeometry, MultiRobotModel, RobotId};
+use unrust_it::{
+    AttachedPayload, CollisionEnvironment, EsdfGridF32, LinkGeometry, MultiRobotModel, RobotId,
+};
 use unrust_it_perception::{
     compensate_radar_frame_into, deskew_lidar_scan_into, CalibrationBundle, CameraIntrinsics,
-    CameraModel, CompensatedRadarDetection, DepthU16, EgoMotionScratch, FilteredCloudSoA,
-    JointStateHistory, LidarIntrinsics, LidarScan, PointTag, RadarDetection, RadarFrame,
-    RadarIntrinsics, RobotSelfFilter, SelfFilterConfig, SensorCalibration, SensorIntrinsics,
-    SensorMount, SensorPoseSpec,
+    CameraModel, CompensatedRadarDetection, DepthU16, DynamicVoxelConfig, DynamicVoxelGrid,
+    EgoMotionScratch, FilteredCloudSoA, JointStateHistory, LidarIntrinsics, LidarScan, PointTag,
+    RadarDetection, RadarFrame, RadarIntrinsics, RobotSelfFilter, RoiCluster, RoiClusterConfig,
+    RoiClusterScratch, SelfFilterConfig, SensorCalibration, SensorIntrinsics, SensorMount,
+    SensorPoseSpec,
 };
 use unrust_it_urdf::add_urdf_to_scene;
 use unrust_it_urdf::presets::ARM_6DOF_URDF;
@@ -20,6 +23,7 @@ struct CountingAlloc;
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static DEALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
@@ -33,6 +37,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = COUNTING.try_with(|active| {
+            if active.get() {
+                let _ = DEALLOC_COUNT.try_with(|n| n.set(n.get() + 1));
+            }
+        });
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -51,11 +60,20 @@ static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 fn assert_zero_allocs<F: FnMut()>(label: &str, mut f: F) {
     ALLOC_COUNT.with(|n| n.set(0));
+    DEALLOC_COUNT.with(|n| n.set(0));
     COUNTING.with(|active| active.set(true));
     f();
     COUNTING.with(|active| active.set(false));
-    let count = ALLOC_COUNT.with(|n| n.get());
-    assert_eq!(count, 0, "{label} performed {count} unexpected heap allocations");
+    let allocs = ALLOC_COUNT.with(|n| n.get());
+    let deallocs = DEALLOC_COUNT.with(|n| n.get());
+    assert_eq!(
+        allocs, 0,
+        "{label} performed {allocs} unexpected heap allocations (deallocs={deallocs})"
+    );
+    assert_eq!(
+        deallocs, 0,
+        "{label} performed {deallocs} unexpected heap deallocations"
+    );
 }
 
 fn build_arm_with_tool_and_rig() -> (
@@ -472,4 +490,53 @@ fn hot_path_depth_lidar_radar_filtering_performs_zero_heap_allocations() {
         )
         .unwrap();
     });
+}
+
+#[test]
+fn hot_path_dynamic_edt_and_roi_clustering_perform_zero_heap_allocations() {
+    let cfg = DynamicVoxelConfig {
+        origin: [0.0, 0.0, 0.0],
+        voxel_size: 0.05,
+        dims: [32, 32, 24],
+        ..DynamicVoxelConfig::default()
+    };
+    let mut grid = DynamicVoxelGrid::new(cfg).unwrap();
+    let mut esdf = EsdfGridF32::new(cfg.origin, cfg.voxel_size, cfg.dims, 1.0);
+
+    let mut cloud = FilteredCloudSoA::with_capacity(256);
+    cloud.len = 256;
+    for i in 0..256 {
+        let c_idx = i / 64;
+        let off = ((i % 64) as f32) * 0.002;
+        cloud.x[i] = 0.40 + (c_idx as f32) * 0.25 + off;
+        cloud.y[i] = 0.60 + (c_idx as f32) * 0.15 + off;
+        cloud.z[i] = 0.45 + off;
+        cloud.tags[i] = PointTag::ObstacleHit;
+    }
+
+    // Warm up rayon pool and ESDF output
+    grid.integrate_filtered_cloud([0.05, 0.5, 0.5], &cloud, 0.0);
+    grid.compute_dynamic_esdf_into(&mut esdf).unwrap();
+
+    let mut roi = RoiClusterScratch::with_capacity(256);
+    let roi_cfg = RoiClusterConfig {
+        roi_center: [0.6, 0.8, 0.5],
+        roi_radius_m: 1.5,
+        cluster_tolerance_m: 0.10,
+        min_points_per_cluster: 4,
+        ..Default::default()
+    };
+    let mut clusters: Vec<RoiCluster> = Vec::with_capacity(48);
+    roi.cluster_filtered_cloud_into(&cloud, &roi_cfg, &mut clusters);
+    assert!(!clusters.is_empty());
+
+    assert_zero_allocs("DynamicVoxelGrid EDT (32x32x24) + integrate_filtered_cloud", || {
+        grid.integrate_filtered_cloud([0.05, 0.5, 0.5], &cloud, 0.033);
+        grid.compute_dynamic_esdf_into(&mut esdf).unwrap();
+    });
+
+    assert_zero_allocs("RoiClusterScratch spatial-hash clustering (256 pts)", || {
+        roi.cluster_filtered_cloud_into(&cloud, &roi_cfg, &mut clusters);
+    });
+    assert!(!clusters.is_empty());
 }

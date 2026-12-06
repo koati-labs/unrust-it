@@ -6,7 +6,9 @@ use crate::scene::{ArmTargetSpec, BuiltWorkcell, FrameSnapshot, PlaybackTrajecto
 use bytemuck::{Pod, Zeroable};
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
 use parry3d::shape::{SharedShape, TypedShape};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock};
 use unrust_it::collision::{isometry_to_parry, parry_to_point, parry_to_vector};
 use unrust_it::{parry_to_isometry, CollidingPair, EsdfGridF32, LinkId, ObstacleId};
 
@@ -91,8 +93,9 @@ pub struct EsdfSliceData {
 /// Custom triangulated CAD / convex hull mesh rendered natively with the opaque solid shader.
 #[derive(Debug, Clone)]
 pub struct CustomMeshDraw {
-    pub vertices: Vec<VertexPN>,
-    pub indices: Vec<u32>,
+    pub geometry_key: usize,
+    pub vertices: Arc<[VertexPN]>,
+    pub indices: Arc<[u32]>,
     pub instance: SolidInstance,
 }
 
@@ -108,6 +111,21 @@ pub struct RenderSceneData {
     pub overlay_lines: Vec<LineVertex>,
     pub xray_lines: Vec<LineVertex>,
     pub esdf_slice: Option<EsdfSliceData>,
+}
+
+impl RenderSceneData {
+    /// Clears all extracted buffers while retaining their heap capacities across frames.
+    pub fn clear(&mut self) {
+        self.cubes.clear();
+        self.cylinders.clear();
+        self.spheres.clear();
+        self.custom_meshes.clear();
+        self.translucent_spheres.clear();
+        self.grid_and_frame_lines.clear();
+        self.overlay_lines.clear();
+        self.xray_lines.clear();
+        self.esdf_slice = None;
+    }
 }
 
 /// Imported waypoint frame / subframe marker rendered as a 3D coordinate triad,
@@ -301,6 +319,32 @@ pub fn extract_render_scene_with_highlights(
     highlights: &SceneHighlights,
 ) -> RenderSceneData {
     let mut out = RenderSceneData::default();
+    extract_render_scene_with_highlights_into(
+        workcell,
+        spec,
+        snapshot,
+        trajectory,
+        camera_eye,
+        overlays,
+        highlights,
+        &mut out,
+    );
+    out
+}
+
+/// Extracts all visible 3D layers into `out`, reusing `out`'s buffer capacities in place.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_render_scene_with_highlights_into(
+    workcell: &BuiltWorkcell,
+    spec: &WorkcellSpec,
+    snapshot: &FrameSnapshot,
+    trajectory: Option<&PlaybackTrajectory>,
+    camera_eye: Vector3<f32>,
+    overlays: &OverlayFlags,
+    highlights: &SceneHighlights,
+    out: &mut RenderSceneData,
+) {
+    out.clear();
     let mut translucent_with_dist: Vec<(f32, SolidInstance)> = Vec::new();
     let hl_cyan = [0.35, 0.94, 1.0, 1.0];
 
@@ -330,7 +374,7 @@ pub fn extract_render_scene_with_highlights(
             if let Some(geom) = workcell.env.link_geometry(link.id) {
                 for (sub_pose, sub_shape) in &geom.convex_shapes {
                     let world = *link_pose * *sub_pose;
-                    push_parry_shape_opaque(&mut out, &world, sub_shape, link_tint);
+                    push_parry_shape_opaque(out, &world, sub_shape, link_tint);
                 }
             }
         }
@@ -354,7 +398,7 @@ pub fn extract_render_scene_with_highlights(
             }
             for (sub_pose, sub_shape) in &payload.geometry.convex_shapes {
                 let world = *payload_pose * *sub_pose;
-                push_parry_shape_opaque(&mut out, &world, sub_shape, tool_color);
+                push_parry_shape_opaque(out, &world, sub_shape, tool_color);
             }
         }
     }
@@ -372,11 +416,11 @@ pub fn extract_render_scene_with_highlights(
             .find(|(id, _)| id.0 as usize == idx)
             .map(|(_, p)| *p);
         if let (Some(obs_pose), Some(raw_obs)) = (maybe_env_pose, workcell.env.obstacles.get(idx)) {
-            push_parry_shape_opaque(&mut out, &obs_pose, &raw_obs.shape, color);
+            push_parry_shape_opaque(out, &obs_pose, &raw_obs.shape, color);
         } else {
             let (shape_pose, shape) = obs_meta.shape.to_parry_shape_and_pose();
             push_parry_shape_opaque(
-                &mut out,
+                out,
                 &(obs_meta.base_pose * shape_pose),
                 &shape,
                 color,
@@ -726,12 +770,8 @@ pub fn extract_render_scene_with_highlights(
 
     // Sort translucent spheres strictly back-to-front relative to camera_eye
     translucent_with_dist.sort_by(|a, b| b.0.total_cmp(&a.0));
-    out.translucent_spheres = translucent_with_dist
-        .into_iter()
-        .map(|(_, inst)| inst)
-        .collect();
-
-    out
+    out.translucent_spheres
+        .extend(translucent_with_dist.into_iter().map(|(_, inst)| inst));
 }
 
 /// Extracts a 2D world-aligned slice (`X`, `Y`, or `Z`) from `esdf`.
@@ -876,12 +916,8 @@ fn push_parry_shape_opaque(
                 push_parry_shape_opaque(out, &combined, sub_shape, color);
             }
         }
-        TypedShape::ConvexPolyhedron(poly) => {
-            let (pts, tris) = poly.to_trimesh();
-            push_trimesh_opaque(out, world_pose, &pts, &tris, color);
-        }
-        TypedShape::TriMesh(tm) => {
-            push_trimesh_opaque(out, world_pose, tm.vertices(), tm.indices(), color);
+        TypedShape::ConvexPolyhedron(_) | TypedShape::TriMesh(_) => {
+            push_cached_trimesh_opaque(out, world_pose, shape, color);
         }
         _ => {
             let parry_pose = isometry_to_parry(world_pose);
@@ -926,13 +962,49 @@ fn push_cylinder_between(
     });
 }
 
-fn push_trimesh_opaque(
+type CachedMeshEntry = (Arc<[VertexPN]>, Arc<[u32]>);
+
+fn tessellation_cache() -> &'static Mutex<HashMap<usize, CachedMeshEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, CachedMeshEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn push_cached_trimesh_opaque(
     out: &mut RenderSceneData,
     world_pose: &Isometry3<f64>,
-    pts: &[parry3d::math::Vector],
-    tris: &[[u32; 3]],
+    shape: &SharedShape,
     color: [f32; 4],
 ) {
+    let key = Arc::as_ptr(&shape.0) as *const () as usize;
+    if let Ok(cache) = tessellation_cache().lock() {
+        if let Some((verts, inds)) = cache.get(&key) {
+            if !inds.is_empty() {
+                out.custom_meshes.push(CustomMeshDraw {
+                    geometry_key: key,
+                    vertices: Arc::clone(verts),
+                    indices: Arc::clone(inds),
+                    instance: SolidInstance {
+                        model_mat: iso_scale_to_mat4(world_pose, [1.0, 1.0, 1.0]),
+                        color,
+                    },
+                });
+            }
+            return;
+        }
+    }
+
+    let (pts_owned, tris_owned);
+    let (pts, tris): (&[parry3d::math::Vector], &[[u32; 3]]) = match shape.as_typed_shape() {
+        TypedShape::ConvexPolyhedron(poly) => {
+            let (p, t) = poly.to_trimesh();
+            pts_owned = p;
+            tris_owned = t;
+            (&pts_owned, &tris_owned)
+        }
+        TypedShape::TriMesh(tm) => (tm.vertices(), tm.indices()),
+        _ => return,
+    };
+
     if pts.is_empty() || tris.is_empty() {
         return;
     }
@@ -966,16 +1038,27 @@ fn push_trimesh_opaque(
         indices.push(base + 1);
         indices.push(base + 2);
     }
-    if !indices.is_empty() {
-        out.custom_meshes.push(CustomMeshDraw {
-            vertices,
-            indices,
-            instance: SolidInstance {
-                model_mat: iso_scale_to_mat4(world_pose, [1.0, 1.0, 1.0]),
-                color,
-            },
-        });
+    if indices.is_empty() {
+        return;
     }
+
+    let verts_arc: Arc<[VertexPN]> = vertices.into();
+    let inds_arc: Arc<[u32]> = indices.into();
+    if let Ok(mut cache) = tessellation_cache().lock() {
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, (Arc::clone(&verts_arc), Arc::clone(&inds_arc)));
+    }
+    out.custom_meshes.push(CustomMeshDraw {
+        geometry_key: key,
+        vertices: verts_arc,
+        indices: inds_arc,
+        instance: SolidInstance {
+            model_mat: iso_scale_to_mat4(world_pose, [1.0, 1.0, 1.0]),
+            color,
+        },
+    });
 }
 
 fn push_translucent_sphere(

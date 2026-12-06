@@ -57,7 +57,7 @@ pub struct RoiCluster {
     pub point_count: usize,
 }
 
-/// Pre-allocated scratch buffers for zero-allocation near-field ROI clustering.
+/// Pre-allocated scratch buffers for zero-allocation near-field $O(N)$ spatial-hash ROI clustering.
 #[derive(Debug)]
 pub struct RoiClusterScratch {
     max_roi_points: usize,
@@ -65,6 +65,11 @@ pub struct RoiClusterScratch {
     visited: Vec<u8>,
     queue: Vec<usize>,
     members: Vec<usize>,
+    table_mask: usize,
+    bucket_heads: Vec<i32>,
+    next_point: Vec<i32>,
+    point_cells: Vec<[i32; 3]>,
+    touched_buckets: Vec<usize>,
 }
 
 impl Clone for RoiClusterScratch {
@@ -77,13 +82,28 @@ impl RoiClusterScratch {
     /// Pre-allocates scratch capacity for up to `max_roi_points` points inside the ROI.
     pub fn with_capacity(max_roi_points: usize) -> Self {
         let cap = max_roi_points.max(64);
+        let table_size = (cap * 2).next_power_of_two().max(128);
         Self {
             max_roi_points: cap,
             roi_points: Vec::with_capacity(cap),
             visited: Vec::with_capacity(cap),
             queue: Vec::with_capacity(cap),
             members: Vec::with_capacity(cap),
+            table_mask: table_size - 1,
+            bucket_heads: vec![-1; table_size],
+            next_point: Vec::with_capacity(cap),
+            point_cells: Vec::with_capacity(cap),
+            touched_buckets: Vec::with_capacity(cap),
         }
+    }
+
+    #[inline]
+    fn hash_cell(cell: [i32; 3], mask: usize) -> usize {
+        let h = (cell[0] as u64)
+            .wrapping_mul(73_856_093)
+            ^ (cell[1] as u64).wrapping_mul(19_349_663)
+            ^ (cell[2] as u64).wrapping_mul(83_492_791);
+        (h as usize) & mask
     }
 
     /// Extracts [`PointTag::ObstacleHit`] points from `cloud` inside `config`'s ROI and clusters
@@ -163,9 +183,33 @@ impl RoiClusterScratch {
         }
         self.visited.clear();
         self.visited.resize(n, 0);
-        let tol_sq = config.cluster_tolerance_m * config.cluster_tolerance_m;
+        let cell_size = config.cluster_tolerance_m.max(1e-4);
+        let inv_cell = 1.0 / cell_size;
+        let tol_sq = cell_size * cell_size;
         let min_pts = config.min_points_per_cluster.max(1);
         let max_out = config.max_clusters.min(MAX_TRACKED_OBSTACLES);
+
+        // Build zero-allocation spatial hash table for O(N) 27-neighbor BFS lookups
+        self.next_point.clear();
+        self.next_point.resize(n, -1);
+        self.point_cells.clear();
+        self.touched_buckets.clear();
+        let mask = self.table_mask;
+
+        for (i, p) in self.roi_points.iter().enumerate() {
+            let cell = [
+                (p[0] * inv_cell).floor() as i32,
+                (p[1] * inv_cell).floor() as i32,
+                (p[2] * inv_cell).floor() as i32,
+            ];
+            self.point_cells.push(cell);
+            let h = Self::hash_cell(cell, mask);
+            if self.bucket_heads[h] == -1 {
+                self.touched_buckets.push(h);
+            }
+            self.next_point[i] = self.bucket_heads[h];
+            self.bucket_heads[h] = i as i32;
+        }
 
         for start in 0..n {
             if self.visited[start] != 0 {
@@ -182,18 +226,30 @@ impl RoiClusterScratch {
                 head += 1;
                 self.members.push(cur);
                 let pc = self.roi_points[cur];
+                let cc = self.point_cells[cur];
 
-                for j in 0..n {
-                    if self.visited[j] != 0 {
-                        continue;
-                    }
-                    let pj = self.roi_points[j];
-                    let dx = pc[0] - pj[0];
-                    let dy = pc[1] - pj[1];
-                    let dz = pc[2] - pj[2];
-                    if dx * dx + dy * dy + dz * dz <= tol_sq {
-                        self.visited[j] = 1;
-                        self.queue.push(j);
+                for ox in -1..=1 {
+                    for oy in -1..=1 {
+                        for oz in -1..=1 {
+                            let ncell = [cc[0] + ox, cc[1] + oy, cc[2] + oz];
+                            let h = Self::hash_cell(ncell, mask);
+                            let mut j_idx = self.bucket_heads[h];
+                            while j_idx >= 0 {
+                                let j = j_idx as usize;
+                                j_idx = self.next_point[j];
+                                if self.visited[j] != 0 {
+                                    continue;
+                                }
+                                let pj = self.roi_points[j];
+                                let dx = pc[0] - pj[0];
+                                let dy = pc[1] - pj[1];
+                                let dz = pc[2] - pj[2];
+                                if dx * dx + dy * dy + dz * dz <= tol_sq {
+                                    self.visited[j] = 1;
+                                    self.queue.push(j);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -250,6 +306,10 @@ impl RoiClusterScratch {
         if out.len() > max_out {
             out.truncate(max_out);
         }
+        for &h in &self.touched_buckets {
+            self.bucket_heads[h] = -1;
+        }
+        self.touched_buckets.clear();
     }
 }
 

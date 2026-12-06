@@ -8,7 +8,8 @@ pub mod spec;
 
 pub use compile::{BuiltWorkcell, CompiledArm, CompiledObstacle, SceneCompileError};
 pub use eval::{
-    evaluate_frame_snapshot, run_planner_sync, FrameSnapshot, PlanMetrics, PlaybackTrajectory,
+    evaluate_frame_snapshot, evaluate_frame_snapshot_into, run_planner_sync,
+    run_planner_sync_cached, FrameSnapshot, GpuPlannerCache, PlanMetrics, PlaybackTrajectory,
     RolloutRibbon, TrajectoryFrame, TrajectoryStage,
 };
 #[cfg(feature = "render")]

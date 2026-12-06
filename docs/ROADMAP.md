@@ -16,7 +16,7 @@ This document tracks all completed engineering phases and commits on `main`, alo
 | **3** | Core 1 kHz zero-alloc polish, `WorldScene`, `unrust-it-io` (TOML/JSON), Dual-Rate Pipeline | **Complete** | `5566be0`, `502e854`, `4bba845`, `c61a1cb` |
 | **4** | `unrust-it-perception`: Calibration ingestion, RGB-D/LiDAR/Radar self-filtering, dynamic ESDF + CV-EKF | **Complete** | `a80f551`, `89e3712`, `5225acd` |
 | **5** | Mobile manipulators (`nq`/`nv`), CAD mesh ingestion (VHACD), ROS 2 / Zenoh / Python / C ABI | **Complete** | `9694d73`, `3530a45`, `e53355a` |
-| **6** | Audit remediation: FFI/CCD/GPU/EDT correctness, full `nq`/`nv` Lie-group unification, zero-alloc SIMD/RT overhaul, `WorldSpec` consolidation | **In Progress (6A–6B Complete)** | See [`docs/ENGINEERING_AUDIT.md`](ENGINEERING_AUDIT.md) |
+| **6** | Audit remediation: FFI/CCD/GPU/EDT correctness, full `nq`/`nv` Lie-group unification, zero-alloc SIMD/RT overhaul, `WorldSpec` consolidation | **In Progress (6A–6C Complete)** | See [`docs/ENGINEERING_AUDIT.md`](ENGINEERING_AUDIT.md) |
 
 ---
 
@@ -151,7 +151,7 @@ Tracked from the whole-repository audit in [`docs/ENGINEERING_AUDIT.md`](ENGINEE
   - Inject linear steering-curvature inequalities into Dykstra QP for `PlanarDrive::Ackermann`, apply `inv_dof_weights` in nominal DLS IK (`H-1`), enforce 3D orientation tolerances in `LookaheadTrajectoryMonitor` (`H-8`), and unwrap `SO(2)` angles prior to `CubicSplinePath` / `JerkLimitedTrajectory` fitting (`H-2`).
 - **Exit Criteria**: End-to-end `DiffDrive` (`nq=9, nv=8`), `Ackermann` (`nq=9, nv=8`), and `Floating` (`nq=13, nv=12`) integration tests pass through `SplitPipeline`, `ClosedChainGraspConstraint`, and `WorldFusionEngine` with zero panics or `WrongDof` errors.
 
-#### Milestone 6C — True Zero-Allocation Hot Paths, SIMD Vectorization & Resident GPU Pipeline
+#### Milestone 6C — True Zero-Allocation Hot Paths, SIMD Vectorization & Resident GPU Pipeline ✅ Complete
 - **Deliverables**:
   - **1 kHz RT Kernel (`H-3, H-8`)**: Remove `obs.shape.clone()` inside `query_signed_distances`, pre-reserve payload and witness capacities in `CollisionWorkspace` and `ReactiveServoController`, move `BridgeCommandSink` serialization behind a lock-free SPSC ring buffer, cache-pad `TripleBufferInner`, and extend `zero_alloc_rt.rs` to count `dealloc()` across `nq != nv`, dynamic payloads, and dense obstacle scenes.
   - **Batch SIMD & GPU (`H-4, H-5`)**: Replace per-chunk heap `Vec`s in `fk_8_wide`/`fk_scalar` with stack `SmallVec` + generic `BatchReal`, fuse sphere `sample_distance` without allocating `world_spheres`/`ee_poses`, skip `final_rollouts` allocation in `BatchMppiOptimizer::optimize`, coalesce `GpuRobotContext` readbacks into a single `CommandEncoder` without `mpsc::channel`, stage topology into WGSL `var<workgroup>` memory, and persist `ResidentGpuBatchBackend` in `StudioWorker`.

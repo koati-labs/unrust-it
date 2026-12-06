@@ -239,11 +239,14 @@ impl ReactiveServoController {
             .iter()
             .filter(|j| matches!(j.joint_type, JointType::Planar { drive: PlanarDrive::Ackermann { .. } }))
             .count();
-        let cbf_cap = 64 + 2 * num_ackermann;
+        let witness_cap = (model.num_links() * (env.obstacles.len().min(64) + 8)
+            + env.attached_payloads().len() * 16)
+            .max(128);
+        let cbf_cap = witness_cap + 2 * num_ackermann;
         Self {
             config,
             workspace: env.create_workspace(model),
-            witnesses: Vec::with_capacity(64),
+            witnesses: Vec::with_capacity(witness_cap.max(512)),
             j_dist_row: vec![0.0; nv],
             j_tan_row: vec![0.0; nv],
             curl_dq: vec![0.0; nv],
@@ -800,7 +803,21 @@ impl ReactiveServoController {
         self.cbf_b_rhs.clear();
         self.cbf_a_winv_a.clear();
 
+        let num_ackermann = model
+            .joints()
+            .iter()
+            .filter(|j| matches!(j.joint_type, JointType::Planar { drive: PlanarDrive::Ackermann { .. } }))
+            .count();
+        let max_cbf_rows = self.cbf_b_rhs.capacity().saturating_sub(2 * num_ackermann);
+        if self.witnesses.len() > max_cbf_rows {
+            self.witnesses
+                .sort_by(|a, b| a.signed_distance.total_cmp(&b.signed_distance));
+        }
+
         for w in &self.witnesses {
+            if self.cbf_b_rhs.len() >= max_cbf_rows {
+                break;
+            }
             let d_min = env.effective_pair_margin(&w.pair, self.config.safety_margin)
                 + self.config.cbf_margin_padding.max(0.0);
             let v_approach = match w.pair {

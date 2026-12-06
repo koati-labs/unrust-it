@@ -133,6 +133,13 @@ pub struct SceneRenderer {
     custom_mesh_verts: DynamicBuffer,
     custom_mesh_indices: DynamicBuffer,
     custom_mesh_instances: DynamicBuffer,
+    cm_verts: Vec<VertexPN>,
+    cm_indices: Vec<u32>,
+    cm_instances: Vec<SolidInstance>,
+    cm_draws: Vec<(u32, u32, i32, u32)>,
+    last_custom_mesh_hash: u64,
+    last_custom_mesh_counts: (u32, u32),
+    last_camera_uniform: Option<[u8; std::mem::size_of::<CameraUniform>()]>,
     translucent_instances: DynamicBuffer,
     grid_lines_buf: DynamicBuffer,
     overlay_lines_buf: DynamicBuffer,
@@ -405,6 +412,13 @@ impl SceneRenderer {
                 wgpu::BufferUsages::VERTEX,
                 2048,
             ),
+            cm_verts: Vec::new(),
+            cm_indices: Vec::new(),
+            cm_instances: Vec::new(),
+            cm_draws: Vec::new(),
+            last_custom_mesh_hash: 0,
+            last_custom_mesh_counts: (0, 0),
+            last_camera_uniform: None,
             translucent_instances: DynamicBuffer::new(
                 device,
                 "trans_inst",
@@ -456,7 +470,12 @@ impl SceneRenderer {
             light_dir: [0.55, 0.35, 0.76, 0.0],
             fill_dir: [-0.65, -0.45, 0.30, 0.0],
         };
-        queue.write_buffer(&self.camera_uniform_buf, 0, bytemuck::bytes_of(&cam_uni));
+        let cam_bytes: [u8; std::mem::size_of::<CameraUniform>()] =
+            *bytemuck::from_bytes(bytemuck::bytes_of(&cam_uni));
+        if self.last_camera_uniform.as_ref() != Some(&cam_bytes) {
+            queue.write_buffer(&self.camera_uniform_buf, 0, &cam_bytes);
+            self.last_camera_uniform = Some(cam_bytes);
+        }
 
         let n_cubes = self.cube_instances.upload(device, queue, &scene.cubes);
         let n_cyls = self
@@ -464,27 +483,60 @@ impl SceneRenderer {
             .upload(device, queue, &scene.cylinders);
         let n_sphs = self.sphere_instances.upload(device, queue, &scene.spheres);
 
-        // Pack custom triangulated CAD / convex hull meshes into contiguous GPU buffers
-        let mut cm_verts: Vec<VertexPN> = Vec::new();
-        let mut cm_indices: Vec<u32> = Vec::new();
-        let mut cm_instances: Vec<SolidInstance> = Vec::with_capacity(scene.custom_meshes.len());
-        let mut cm_draws: Vec<(u32, u32, i32, u32)> = Vec::with_capacity(scene.custom_meshes.len());
-        for (inst_idx, cm) in scene.custom_meshes.iter().enumerate() {
+        // Compute hash over active custom mesh geometry keys & counts; re-upload vertex/index
+        // buffers only when geometry topology changes, and stream only SolidInstance transforms every frame.
+        let mut geom_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        self.cm_instances.clear();
+        for cm in &scene.custom_meshes {
             if cm.vertices.is_empty() || cm.indices.is_empty() {
                 continue;
             }
-            let base_v = cm_verts.len() as i32;
-            let idx_start = cm_indices.len() as u32;
-            cm_verts.extend_from_slice(&cm.vertices);
-            cm_indices.extend_from_slice(&cm.indices);
-            cm_instances.push(cm.instance);
-            cm_draws.push((idx_start, cm.indices.len() as u32, base_v, inst_idx as u32));
+            for word in [
+                cm.geometry_key as u64,
+                cm.vertices.len() as u64,
+                cm.indices.len() as u64,
+            ] {
+                geom_hash ^= word;
+                geom_hash = geom_hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            self.cm_instances.push(cm.instance);
         }
-        let n_cm_verts = self.custom_mesh_verts.upload(device, queue, &cm_verts);
-        let n_cm_indices = self.custom_mesh_indices.upload(device, queue, &cm_indices);
-        let _ = self
-            .custom_mesh_instances
-            .upload(device, queue, &cm_instances);
+
+        let (n_cm_verts, n_cm_indices) = if self.cm_instances.is_empty() {
+            self.last_custom_mesh_hash = geom_hash;
+            self.last_custom_mesh_counts = (0, 0);
+            self.cm_draws.clear();
+            (0, 0)
+        } else {
+            if geom_hash != self.last_custom_mesh_hash || self.last_custom_mesh_counts == (0, 0) {
+                self.cm_verts.clear();
+                self.cm_indices.clear();
+                self.cm_draws.clear();
+                let mut inst_idx = 0_u32;
+                for cm in &scene.custom_meshes {
+                    if cm.vertices.is_empty() || cm.indices.is_empty() {
+                        continue;
+                    }
+                    let base_v = self.cm_verts.len() as i32;
+                    let idx_start = self.cm_indices.len() as u32;
+                    self.cm_verts.extend_from_slice(&cm.vertices);
+                    self.cm_indices.extend_from_slice(&cm.indices);
+                    self.cm_draws
+                        .push((idx_start, cm.indices.len() as u32, base_v, inst_idx));
+                    inst_idx += 1;
+                }
+                let nv = self.custom_mesh_verts.upload(device, queue, &self.cm_verts);
+                let ni = self
+                    .custom_mesh_indices
+                    .upload(device, queue, &self.cm_indices);
+                self.last_custom_mesh_hash = geom_hash;
+                self.last_custom_mesh_counts = (nv, ni);
+            }
+            let _ = self
+                .custom_mesh_instances
+                .upload(device, queue, &self.cm_instances);
+            self.last_custom_mesh_counts
+        };
         let n_trans = self
             .translucent_instances
             .upload(device, queue, &scene.translucent_spheres);
@@ -584,7 +636,7 @@ impl SceneRenderer {
                         self.custom_mesh_indices.buffer.slice(..),
                         wgpu::IndexFormat::Uint32,
                     );
-                    for &(idx_start, idx_count, base_v, inst_idx) in &cm_draws {
+                    for &(idx_start, idx_count, base_v, inst_idx) in &self.cm_draws {
                         pass.draw_indexed(
                             idx_start..(idx_start + idx_count),
                             base_v,

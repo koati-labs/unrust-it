@@ -19,7 +19,8 @@ use nalgebra::{Isometry3, Point3, Vector3};
 use parry3d::math::Vector as ParryVector;
 use parry3d::shape::{SharedShape, TypedShape};
 use rayon::prelude::*;
-use wide::f32x8;
+use smallvec::SmallVec;
+use wide::{f32x8, CmpGt};
 
 /// Maximum link count supported by static `rollout.wgsl` stack arrays.
 pub const MAX_WGSL_LINKS: usize = 128;
@@ -765,6 +766,45 @@ impl EsdfGridF32 {
         self.bump_generation();
     }
 
+    /// $O(1)$ branchless trilinear interpolation of signed distance only at world point `p = [x, y, z]`.
+    #[inline]
+    pub fn sample_distance(&self, p: [f32; 3]) -> Option<f32> {
+        let gx = (p[0] - self.origin[0]) * self.inv_voxel_size - 0.5;
+        let gy = (p[1] - self.origin[1]) * self.inv_voxel_size - 0.5;
+        let gz = (p[2] - self.origin[2]) * self.inv_voxel_size - 0.5;
+
+        if gx < 0.0 || gy < 0.0 || gz < 0.0 {
+            return None;
+        }
+        let (ix, iy, iz) = (gx as usize, gy as usize, gz as usize);
+        if ix + 1 >= self.dims[0] || iy + 1 >= self.dims[1] || iz + 1 >= self.dims[2] {
+            return None;
+        }
+
+        let (tx, ty, tz) = (gx - ix as f32, gy - iy as f32, gz - iz as f32);
+        let stride_y = self.dims[0];
+        let stride_z = self.dims[0] * self.dims[1];
+        let base = iz * stride_z + iy * stride_y + ix;
+
+        let c000 = self.distances[base];
+        let c100 = self.distances[base + 1];
+        let c010 = self.distances[base + stride_y];
+        let c110 = self.distances[base + stride_y + 1];
+        let c001 = self.distances[base + stride_z];
+        let c101 = self.distances[base + stride_z + 1];
+        let c011 = self.distances[base + stride_z + stride_y];
+        let c111 = self.distances[base + stride_z + stride_y + 1];
+
+        let c00 = c000 * (1.0 - tx) + c100 * tx;
+        let c10 = c010 * (1.0 - tx) + c110 * tx;
+        let c01 = c001 * (1.0 - tx) + c101 * tx;
+        let c11 = c011 * (1.0 - tx) + c111 * tx;
+
+        let c0 = c00 * (1.0 - ty) + c10 * ty;
+        let c1 = c01 * (1.0 - ty) + c11 * ty;
+        Some(c0 * (1.0 - tz) + c1 * tz)
+    }
+
     /// $O(1)$ branchless trilinear interpolation of signed distance and unit gradient `[gx, gy, gz]`
     /// at world point `p = [x, y, z]`.
     #[inline]
@@ -863,11 +903,9 @@ impl CpuSimdBatchBackend {
         out_ees_8: &mut [[f32; 7]],
     ) {
         let dof = model.dof;
-        let num_links = model.num_links;
-
-        let mut q_simd = vec![f32x8::ZERO; dof];
-        for (d, slot) in q_simd.iter_mut().enumerate() {
-            *slot = f32x8::from([
+        let mut q_simd: SmallVec<[f32x8; 32]> = SmallVec::with_capacity(dof);
+        for d in 0..dof {
+            q_simd.push(f32x8::from([
                 q_8[d],
                 q_8[dof + d],
                 q_8[2 * dof + d],
@@ -876,98 +914,12 @@ impl CpuSimdBatchBackend {
                 q_8[5 * dof + d],
                 q_8[6 * dof + d],
                 q_8[7 * dof + d],
-            ]);
+            ]));
         }
 
-        let mut link_t = vec![[f32x8::ZERO; 3]; num_links];
-        let mut link_q =
-            vec![[f32x8::ZERO, f32x8::ZERO, f32x8::ZERO, f32x8::ONE]; num_links];
-
-        for joint in &model.joints {
-            let (p_t, p_q) = if joint.parent_link == u32::MAX {
-                (
-                    [f32x8::ZERO; 3],
-                    [f32x8::ZERO, f32x8::ZERO, f32x8::ZERO, f32x8::ONE],
-                )
-            } else {
-                let p_idx = joint.parent_link as usize;
-                (link_t[p_idx], link_q[p_idx])
-            };
-
-            let o_t = [
-                f32x8::splat(joint.origin_xyz[0]),
-                f32x8::splat(joint.origin_xyz[1]),
-                f32x8::splat(joint.origin_xyz[2]),
-            ];
-            let o_q = [
-                f32x8::splat(joint.origin_quat_xyzw[0]),
-                f32x8::splat(joint.origin_quat_xyzw[1]),
-                f32x8::splat(joint.origin_quat_xyzw[2]),
-                f32x8::splat(joint.origin_quat_xyzw[3]),
-            ];
-
-            let base_t = simd_transform_point(&p_t, &p_q, &o_t);
-            let base_q = simd_quat_mul(&p_q, &o_q);
-
-            let q_val = if joint.q_index == u32::MAX {
-                f32x8::ZERO
-            } else {
-                q_simd[joint.q_index as usize]
-            };
-
-            let ax = [
-                f32x8::splat(joint.axis_xyz[0]),
-                f32x8::splat(joint.axis_xyz[1]),
-                f32x8::splat(joint.axis_xyz[2]),
-            ];
-
-            let (c_t, c_q) = match joint.kind {
-                JOINT_KIND_REVOLUTE => {
-                    let half = q_val * f32x8::splat(0.5);
-                    let (s, c) = half.sin_cos();
-                    let j_q = [ax[0] * s, ax[1] * s, ax[2] * s, c];
-                    (base_t, simd_quat_mul(&base_q, &j_q))
-                }
-                JOINT_KIND_PRISMATIC => {
-                    let local_disp = [ax[0] * q_val, ax[1] * q_val, ax[2] * q_val];
-                    (
-                        simd_transform_point(&base_t, &base_q, &local_disp),
-                        base_q,
-                    )
-                }
-                JOINT_KIND_PLANAR => {
-                    let qi = joint.q_index as usize;
-                    let local_disp = [q_simd[qi], q_simd[qi + 1], f32x8::ZERO];
-                    let half = q_simd[qi + 2] * f32x8::splat(0.5);
-                    let (s, c) = half.sin_cos();
-                    let j_q = [f32x8::ZERO, f32x8::ZERO, s, c];
-                    (
-                        simd_transform_point(&base_t, &base_q, &local_disp),
-                        simd_quat_mul(&base_q, &j_q),
-                    )
-                }
-                JOINT_KIND_FLOATING => {
-                    let qi = joint.q_index as usize;
-                    let local_disp = [q_simd[qi], q_simd[qi + 1], q_simd[qi + 2]];
-                    let qx = q_simd[qi + 3];
-                    let qy = q_simd[qi + 4];
-                    let qz = q_simd[qi + 5];
-                    let qw = q_simd[qi + 6];
-                    let norm_sq = qx * qx + qy * qy + qz * qz + qw * qw;
-                    let inv_n = f32x8::ONE / norm_sq.max(f32x8::splat(1e-12)).sqrt();
-                    let j_q = [qx * inv_n, qy * inv_n, qz * inv_n, qw * inv_n];
-                    (
-                        simd_transform_point(&base_t, &base_q, &local_disp),
-                        simd_quat_mul(&base_q, &j_q),
-                    )
-                }
-                _ => (base_t, base_q),
-            };
-
-            let child_idx = joint.child_link as usize;
-            link_t[child_idx] = c_t;
-            link_q[child_idx] = c_q;
-        }
+        let mut link_t: SmallVec<[[f32x8; 3]; 32]> = SmallVec::new();
+        let mut link_q: SmallVec<[[f32x8; 4]; 32]> = SmallVec::new();
+        fk_links_generic(model, &q_simd, &mut link_t, &mut link_q);
 
         let num_spheres = model.spheres.len();
         for (s_idx, s) in model.spheres.iter().enumerate() {
@@ -977,7 +929,7 @@ impl CpuSimdBatchBackend {
                 f32x8::splat(s.local_center[1]),
                 f32x8::splat(s.local_center[2]),
             ];
-            let world_p = simd_transform_point(&link_t[l_idx], &link_q[l_idx], &local_p);
+            let world_p = batch_transform_point(&link_t[l_idx], &link_q[l_idx], &local_p);
             let wx: [f32; 8] = world_p[0].into();
             let wy: [f32; 8] = world_p[1].into();
             let wz: [f32; 8] = world_p[2].into();
@@ -1001,8 +953,8 @@ impl CpuSimdBatchBackend {
                 f32x8::splat(ee.local_quat_xyzw[2]),
                 f32x8::splat(ee.local_quat_xyzw[3]),
             ];
-            let ee_t = simd_transform_point(&link_t[l_idx], &link_q[l_idx], &local_t);
-            let ee_q = simd_quat_mul(&link_q[l_idx], &local_q);
+            let ee_t = batch_transform_point(&link_t[l_idx], &link_q[l_idx], &local_t);
+            let ee_q = batch_quat_mul(&link_q[l_idx], &local_q);
 
             let tx: [f32; 8] = ee_t[0].into();
             let ty: [f32; 8] = ee_t[1].into();
@@ -1028,88 +980,20 @@ impl CpuSimdBatchBackend {
         out_spheres: &mut [[f32; 4]],
         out_ees: &mut [[f32; 7]],
     ) {
-        let num_links = model.num_links;
-        let mut link_t = vec![[0.0_f32; 3]; num_links];
-        let mut link_q = vec![[0.0_f32, 0.0, 0.0, 1.0]; num_links];
-
-        for joint in &model.joints {
-            let (p_t, p_q) = if joint.parent_link == u32::MAX {
-                ([0.0; 3], [0.0, 0.0, 0.0, 1.0])
-            } else {
-                let p_idx = joint.parent_link as usize;
-                (link_t[p_idx], link_q[p_idx])
-            };
-            let base_t = scalar_transform_point(&p_t, &p_q, &joint.origin_xyz);
-            let base_q = scalar_quat_mul(&p_q, &joint.origin_quat_xyzw);
-            let q_val = if joint.q_index == u32::MAX {
-                0.0
-            } else {
-                q[joint.q_index as usize]
-            };
-
-            let (c_t, c_q) = match joint.kind {
-                JOINT_KIND_REVOLUTE => {
-                    let half = 0.5 * q_val;
-                    let (s, c) = half.sin_cos();
-                    let j_q = [
-                        joint.axis_xyz[0] * s,
-                        joint.axis_xyz[1] * s,
-                        joint.axis_xyz[2] * s,
-                        c,
-                    ];
-                    (base_t, scalar_quat_mul(&base_q, &j_q))
-                }
-                JOINT_KIND_PRISMATIC => {
-                    let disp = [
-                        joint.axis_xyz[0] * q_val,
-                        joint.axis_xyz[1] * q_val,
-                        joint.axis_xyz[2] * q_val,
-                    ];
-                    (scalar_transform_point(&base_t, &base_q, &disp), base_q)
-                }
-                JOINT_KIND_PLANAR => {
-                    let qi = joint.q_index as usize;
-                    let disp = [q[qi], q[qi + 1], 0.0];
-                    let (s, c) = (0.5 * q[qi + 2]).sin_cos();
-                    let j_q = [0.0, 0.0, s, c];
-                    (
-                        scalar_transform_point(&base_t, &base_q, &disp),
-                        scalar_quat_mul(&base_q, &j_q),
-                    )
-                }
-                JOINT_KIND_FLOATING => {
-                    let qi = joint.q_index as usize;
-                    let disp = [q[qi], q[qi + 1], q[qi + 2]];
-                    let (qx, qy, qz, qw) = (q[qi + 3], q[qi + 4], q[qi + 5], q[qi + 6]);
-                    let n2 = qx * qx + qy * qy + qz * qz + qw * qw;
-                    let j_q = if n2 > 1e-12 {
-                        let inv_n = n2.sqrt().recip();
-                        [qx * inv_n, qy * inv_n, qz * inv_n, qw * inv_n]
-                    } else {
-                        [0.0, 0.0, 0.0, 1.0]
-                    };
-                    (
-                        scalar_transform_point(&base_t, &base_q, &disp),
-                        scalar_quat_mul(&base_q, &j_q),
-                    )
-                }
-                _ => (base_t, base_q),
-            };
-            let child_idx = joint.child_link as usize;
-            link_t[child_idx] = c_t;
-            link_q[child_idx] = c_q;
-        }
+        let mut link_t: SmallVec<[[f32; 3]; 32]> = SmallVec::new();
+        let mut link_q: SmallVec<[[f32; 4]; 32]> = SmallVec::new();
+        fk_links_generic(model, q, &mut link_t, &mut link_q);
 
         for (s_idx, s) in model.spheres.iter().enumerate() {
             let l_idx = s.link_index as usize;
-            let wp = scalar_transform_point(&link_t[l_idx], &link_q[l_idx], &s.local_center);
+            let wp = batch_transform_point(&link_t[l_idx], &link_q[l_idx], &s.local_center);
             out_spheres[s_idx] = [wp[0], wp[1], wp[2], s.radius];
         }
 
         for (ee_idx, ee) in model.end_effectors.iter().enumerate() {
             let l_idx = ee.link_index as usize;
-            let t = scalar_transform_point(&link_t[l_idx], &link_q[l_idx], &ee.local_xyz);
-            let q_ee = scalar_quat_mul(&link_q[l_idx], &ee.local_quat_xyzw);
+            let t = batch_transform_point(&link_t[l_idx], &link_q[l_idx], &ee.local_xyz);
+            let q_ee = batch_quat_mul(&link_q[l_idx], &ee.local_quat_xyzw);
             out_ees[ee_idx] = [t[0], t[1], t[2], q_ee[0], q_ee[1], q_ee[2], q_ee[3]];
         }
     }
@@ -1170,58 +1054,139 @@ impl BatchRolloutBackend for CpuSimdBatchBackend {
         assert_eq!(out_costs.len(), batch_size);
 
         let num_spheres = model.spheres.len();
-        let num_ees = model.end_effectors.len();
-        let mut world_spheres = vec![[0.0_f32; 4]; batch_size * num_spheres];
-        let mut ee_poses = vec![[0.0_f32; 7]; batch_size * num_ees];
-
-        self.forward_kinematics_batch_f32(model, q_batch, &mut world_spheres, &mut ee_poses);
-
         let act = activation_distance.max(1e-4);
         let inv_two_act = 0.5 / act;
 
-        out_costs
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(b, cost_out)| {
-                let spheres_b = &world_spheres[b * num_spheres..(b + 1) * num_spheres];
-                let mut total_cost = 0.0_f32;
+        let num_chunks = batch_size / 8;
+        if num_chunks > 0 {
+            q_batch[..num_chunks * 8 * dof]
+                .par_chunks_exact(8 * dof)
+                .zip(out_costs[..num_chunks * 8].par_chunks_exact_mut(8))
+                .for_each(|(q_chunk, cost_chunk)| {
+                    let mut q_simd: SmallVec<[f32x8; 32]> = SmallVec::with_capacity(dof);
+                    for d in 0..dof {
+                        q_simd.push(f32x8::from([
+                            q_chunk[d],
+                            q_chunk[dof + d],
+                            q_chunk[2 * dof + d],
+                            q_chunk[3 * dof + d],
+                            q_chunk[4 * dof + d],
+                            q_chunk[5 * dof + d],
+                            q_chunk[6 * dof + d],
+                            q_chunk[7 * dof + d],
+                        ]));
+                    }
 
-                for pair in &model.active_self_pairs {
-                    let sa = spheres_b[pair.sphere_a as usize];
-                    let sb = spheres_b[pair.sphere_b as usize];
-                    let dx = sa[0] - sb[0];
-                    let dy = sa[1] - sb[1];
-                    let dz = sa[2] - sb[2];
-                    let d = (dx * dx + dy * dy + dz * dz).sqrt() - pair.combined_radius;
-                    let (pair_act, pair_inv_two_act) = if pair.activation_distance > 0.0 {
-                        let a = pair.activation_distance.max(1e-4);
-                        (a, 0.5 / a)
-                    } else {
-                        (act, inv_two_act)
-                    };
-                    total_cost += smooth_hinge_cost(d, pair_act, pair_inv_two_act);
-                }
+                    let mut link_t: SmallVec<[[f32x8; 3]; 32]> = SmallVec::new();
+                    let mut link_q: SmallVec<[[f32x8; 4]; 32]> = SmallVec::new();
+                    fk_links_generic(model, &q_simd, &mut link_t, &mut link_q);
 
-                if let Some(grid) = esdf {
-                    for (s_meta, s) in model.spheres.iter().zip(spheres_b.iter()) {
-                        if let Some((voxel_d, _grad)) =
-                            grid.sample_distance_and_gradient([s[0], s[1], s[2]])
-                        {
-                            let d = voxel_d - (s[3] + s_meta.esdf_margin);
-                            let (s_act, s_inv_two_act) = if s_meta.esdf_activation > 0.0 {
-                                let a = s_meta.esdf_activation.max(1e-4);
-                                (a, 0.5 / a)
-                            } else {
-                                (act, inv_two_act)
-                            };
-                            total_cost += smooth_hinge_cost(d, s_act, s_inv_two_act);
+                    let mut spheres_chunk: SmallVec<[[f32; 4]; 512]> =
+                        smallvec::smallvec![[0.0_f32; 4]; 8 * num_spheres];
+                    for (s_idx, s) in model.spheres.iter().enumerate() {
+                        let l_idx = s.link_index as usize;
+                        let local_p = [
+                            f32x8::splat(s.local_center[0]),
+                            f32x8::splat(s.local_center[1]),
+                            f32x8::splat(s.local_center[2]),
+                        ];
+                        let world_p =
+                            batch_transform_point(&link_t[l_idx], &link_q[l_idx], &local_p);
+                        let wx: [f32; 8] = world_p[0].into();
+                        let wy: [f32; 8] = world_p[1].into();
+                        let wz: [f32; 8] = world_p[2].into();
+                        for lane in 0..8 {
+                            spheres_chunk[lane * num_spheres + s_idx] =
+                                [wx[lane], wy[lane], wz[lane], s.radius];
                         }
                     }
-                }
 
-                *cost_out = total_cost;
-            });
+                    for lane in 0..8 {
+                        let spheres_b =
+                            &spheres_chunk[lane * num_spheres..(lane + 1) * num_spheres];
+                        cost_chunk[lane] = eval_single_state_collision_cost(
+                            model,
+                            esdf,
+                            spheres_b,
+                            act,
+                            inv_two_act,
+                        );
+                    }
+                });
+        }
+
+        let tail_start = num_chunks * 8;
+        if tail_start < batch_size {
+            let mut link_t: SmallVec<[[f32; 3]; 32]> = SmallVec::new();
+            let mut link_q: SmallVec<[[f32; 4]; 32]> = SmallVec::new();
+            let mut spheres_buf: SmallVec<[[f32; 4]; 64]> =
+                smallvec::smallvec![[0.0_f32; 4]; num_spheres];
+            for b in tail_start..batch_size {
+                let q_slice = &q_batch[b * dof..(b + 1) * dof];
+                fk_links_generic(model, q_slice, &mut link_t, &mut link_q);
+                for (s_idx, s) in model.spheres.iter().enumerate() {
+                    let l_idx = s.link_index as usize;
+                    let wp = batch_transform_point(
+                        &link_t[l_idx],
+                        &link_q[l_idx],
+                        &s.local_center,
+                    );
+                    spheres_buf[s_idx] = [wp[0], wp[1], wp[2], s.radius];
+                }
+                out_costs[b] = eval_single_state_collision_cost(
+                    model,
+                    esdf,
+                    &spheres_buf,
+                    act,
+                    inv_two_act,
+                );
+            }
+        }
     }
+}
+
+#[inline]
+fn eval_single_state_collision_cost(
+    model: &FlatRobotModelF32,
+    esdf: Option<&EsdfGridF32>,
+    spheres_b: &[[f32; 4]],
+    act: f32,
+    inv_two_act: f32,
+) -> f32 {
+    let mut total_cost = 0.0_f32;
+
+    for pair in &model.active_self_pairs {
+        let sa = spheres_b[pair.sphere_a as usize];
+        let sb = spheres_b[pair.sphere_b as usize];
+        let dx = sa[0] - sb[0];
+        let dy = sa[1] - sb[1];
+        let dz = sa[2] - sb[2];
+        let d = (dx * dx + dy * dy + dz * dz).sqrt() - pair.combined_radius;
+        let (pair_act, pair_inv_two_act) = if pair.activation_distance > 0.0 {
+            let a = pair.activation_distance.max(1e-4);
+            (a, 0.5 / a)
+        } else {
+            (act, inv_two_act)
+        };
+        total_cost += smooth_hinge_cost(d, pair_act, pair_inv_two_act);
+    }
+
+    if let Some(grid) = esdf {
+        for (s_meta, s) in model.spheres.iter().zip(spheres_b.iter()) {
+            if let Some(voxel_d) = grid.sample_distance([s[0], s[1], s[2]]) {
+                let d = voxel_d - (s[3] + s_meta.esdf_margin);
+                let (s_act, s_inv_two_act) = if s_meta.esdf_activation > 0.0 {
+                    let a = s_meta.esdf_activation.max(1e-4);
+                    (a, 0.5 / a)
+                } else {
+                    (act, inv_two_act)
+                };
+                total_cost += smooth_hinge_cost(d, s_act, s_inv_two_act);
+            }
+        }
+    }
+
+    total_cost
 }
 
 /// Cross-platform GPU compute backend powered by `wgpu` (Metal on Apple Silicon, Vulkan on Linux/Windows, DX12, WebGPU).
@@ -1826,8 +1791,76 @@ pub fn smooth_hinge_cost(signed_dist: f32, activation_dist: f32, inv_two_act: f3
     }
 }
 
+trait BatchReal:
+    Copy
+    + std::ops::Add<Output = Self>
+    + std::ops::Sub<Output = Self>
+    + std::ops::Mul<Output = Self>
+{
+    const ZERO: Self;
+    const ONE: Self;
+    fn splat(v: f32) -> Self;
+    fn sin_cos(self) -> (Self, Self);
+    fn normalize_quat_or_identity(qx: Self, qy: Self, qz: Self, qw: Self) -> [Self; 4];
+}
+
+impl BatchReal for f32 {
+    const ZERO: Self = 0.0;
+    const ONE: Self = 1.0;
+
+    #[inline(always)]
+    fn splat(v: f32) -> Self {
+        v
+    }
+
+    #[inline(always)]
+    fn sin_cos(self) -> (Self, Self) {
+        f32::sin_cos(self)
+    }
+
+    #[inline(always)]
+    fn normalize_quat_or_identity(qx: Self, qy: Self, qz: Self, qw: Self) -> [Self; 4] {
+        let n2 = qx * qx + qy * qy + qz * qz + qw * qw;
+        if n2 > 1e-12 {
+            let inv_n = n2.sqrt().recip();
+            [qx * inv_n, qy * inv_n, qz * inv_n, qw * inv_n]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    }
+}
+
+impl BatchReal for f32x8 {
+    const ZERO: Self = f32x8::ZERO;
+    const ONE: Self = f32x8::ONE;
+
+    #[inline(always)]
+    fn splat(v: f32) -> Self {
+        f32x8::splat(v)
+    }
+
+    #[inline(always)]
+    fn sin_cos(self) -> (Self, Self) {
+        f32x8::sin_cos(self)
+    }
+
+    #[inline(always)]
+    fn normalize_quat_or_identity(qx: Self, qy: Self, qz: Self, qw: Self) -> [Self; 4] {
+        let eps = f32x8::splat(1e-12);
+        let n2 = qx * qx + qy * qy + qz * qz + qw * qw;
+        let valid = n2.cmp_gt(eps);
+        let inv_n = f32x8::ONE / n2.max(eps).sqrt();
+        [
+            valid.blend(qx * inv_n, f32x8::ZERO),
+            valid.blend(qy * inv_n, f32x8::ZERO),
+            valid.blend(qz * inv_n, f32x8::ZERO),
+            valid.blend(qw * inv_n, f32x8::ONE),
+        ]
+    }
+}
+
 #[inline(always)]
-fn simd_quat_mul(a: &[f32x8; 4], b: &[f32x8; 4]) -> [f32x8; 4] {
+fn batch_quat_mul<R: BatchReal>(a: &[R; 4], b: &[R; 4]) -> [R; 4] {
     [
         a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
         a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
@@ -1837,8 +1870,8 @@ fn simd_quat_mul(a: &[f32x8; 4], b: &[f32x8; 4]) -> [f32x8; 4] {
 }
 
 #[inline(always)]
-fn simd_transform_point(t: &[f32x8; 3], q: &[f32x8; 4], p: &[f32x8; 3]) -> [f32x8; 3] {
-    let two = f32x8::splat(2.0);
+fn batch_transform_point<R: BatchReal>(t: &[R; 3], q: &[R; 4], p: &[R; 3]) -> [R; 3] {
+    let two = R::splat(2.0);
     let uv_x = two * (q[1] * p[2] - q[2] * p[1]);
     let uv_y = two * (q[2] * p[0] - q[0] * p[2]);
     let uv_z = two * (q[0] * p[1] - q[1] * p[0]);
@@ -1854,31 +1887,94 @@ fn simd_transform_point(t: &[f32x8; 3], q: &[f32x8; 4], p: &[f32x8; 3]) -> [f32x
     ]
 }
 
-#[inline(always)]
-fn scalar_quat_mul(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
-    [
-        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-    ]
-}
+#[inline]
+fn fk_links_generic<R: BatchReal>(
+    model: &FlatRobotModelF32,
+    q_vals: &[R],
+    link_t: &mut SmallVec<[[R; 3]; 32]>,
+    link_q: &mut SmallVec<[[R; 4]; 32]>,
+) {
+    link_t.clear();
+    link_t.resize(model.num_links, [R::ZERO; 3]);
+    link_q.clear();
+    link_q.resize(model.num_links, [R::ZERO, R::ZERO, R::ZERO, R::ONE]);
 
-#[inline(always)]
-fn scalar_transform_point(t: &[f32; 3], q: &[f32; 4], p: &[f32; 3]) -> [f32; 3] {
-    let uv_x = 2.0 * (q[1] * p[2] - q[2] * p[1]);
-    let uv_y = 2.0 * (q[2] * p[0] - q[0] * p[2]);
-    let uv_z = 2.0 * (q[0] * p[1] - q[1] * p[0]);
+    let half_c = R::splat(0.5);
+    for joint in &model.joints {
+        let (p_t, p_q) = if joint.parent_link == u32::MAX {
+            ([R::ZERO; 3], [R::ZERO, R::ZERO, R::ZERO, R::ONE])
+        } else {
+            let p_idx = joint.parent_link as usize;
+            (link_t[p_idx], link_q[p_idx])
+        };
 
-    let uuv_x = q[1] * uv_z - q[2] * uv_y;
-    let uuv_y = q[2] * uv_x - q[0] * uv_z;
-    let uuv_z = q[0] * uv_y - q[1] * uv_x;
+        let o_t = [
+            R::splat(joint.origin_xyz[0]),
+            R::splat(joint.origin_xyz[1]),
+            R::splat(joint.origin_xyz[2]),
+        ];
+        let o_q = [
+            R::splat(joint.origin_quat_xyzw[0]),
+            R::splat(joint.origin_quat_xyzw[1]),
+            R::splat(joint.origin_quat_xyzw[2]),
+            R::splat(joint.origin_quat_xyzw[3]),
+        ];
 
-    [
-        t[0] + p[0] + q[3] * uv_x + uuv_x,
-        t[1] + p[1] + q[3] * uv_y + uuv_y,
-        t[2] + p[2] + q[3] * uv_z + uuv_z,
-    ]
+        let base_t = batch_transform_point(&p_t, &p_q, &o_t);
+        let base_q = batch_quat_mul(&p_q, &o_q);
+
+        let q_val = if joint.q_index == u32::MAX {
+            R::ZERO
+        } else {
+            q_vals[joint.q_index as usize]
+        };
+        let ax = [
+            R::splat(joint.axis_xyz[0]),
+            R::splat(joint.axis_xyz[1]),
+            R::splat(joint.axis_xyz[2]),
+        ];
+
+        let (c_t, c_q) = match joint.kind {
+            JOINT_KIND_REVOLUTE => {
+                let (s, c) = (q_val * half_c).sin_cos();
+                let j_q = [ax[0] * s, ax[1] * s, ax[2] * s, c];
+                (base_t, batch_quat_mul(&base_q, &j_q))
+            }
+            JOINT_KIND_PRISMATIC => {
+                let disp = [ax[0] * q_val, ax[1] * q_val, ax[2] * q_val];
+                (batch_transform_point(&base_t, &base_q, &disp), base_q)
+            }
+            JOINT_KIND_PLANAR => {
+                let qi = joint.q_index as usize;
+                let disp = [q_vals[qi], q_vals[qi + 1], R::ZERO];
+                let (s, c) = (q_vals[qi + 2] * half_c).sin_cos();
+                let j_q = [R::ZERO, R::ZERO, s, c];
+                (
+                    batch_transform_point(&base_t, &base_q, &disp),
+                    batch_quat_mul(&base_q, &j_q),
+                )
+            }
+            JOINT_KIND_FLOATING => {
+                let qi = joint.q_index as usize;
+                let disp = [q_vals[qi], q_vals[qi + 1], q_vals[qi + 2]];
+                let j_q = R::normalize_quat_or_identity(
+                    q_vals[qi + 3],
+                    q_vals[qi + 4],
+                    q_vals[qi + 5],
+                    q_vals[qi + 6],
+                );
+                (
+                    batch_transform_point(&base_t, &base_q, &disp),
+                    batch_quat_mul(&base_q, &j_q),
+                )
+            }
+            _ => (base_t, base_q),
+        };
+
+        let child_idx = joint.child_link as usize;
+        link_t[child_idx] = c_t;
+        link_q[child_idx] = c_q;
+    }
 }
 
 impl From<&Point3<f64>> for EsdfGridF32 {
@@ -2020,7 +2116,8 @@ impl GpuRobotContext {
         let q_cap_bytes = (max_batch_size * dof * 4).max(16) as u64;
         let spheres_cap_bytes = (max_batch_size * num_spheres * 16).max(16) as u64;
         let scalars_cap_bytes = ((max_batch_size * num_ees * 28).max(max_batch_size * 4)).max(16) as u64;
-        let staging_cap_bytes = spheres_cap_bytes.max(scalars_cap_bytes);
+        let aligned_spheres_cap = (spheres_cap_bytes + 255) & !255;
+        let staging_cap_bytes = aligned_spheres_cap + scalars_cap_bytes;
 
         let q_buf = backend.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("resident_q_batch"),
@@ -2201,43 +2298,34 @@ impl GpuRobotContext {
         }
     }
 
-    fn read_via_staging(
-        &self,
-        backend: &WgpuBatchBackend,
-        src_buffer: &wgpu::Buffer,
-        byte_len: u64,
-        dst_bytes: &mut [u8],
-    ) {
-        if byte_len == 0 {
-            return;
-        }
-        let mut encoder = backend
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("resident_readback_encoder"),
-            });
-        encoder.copy_buffer_to_buffer(src_buffer, 0, &self.staging_buf, 0, byte_len);
-        backend.queue.submit(Some(encoder.finish()));
-
+    fn map_staging_sync(&self, backend: &WgpuBatchBackend, byte_len: u64) {
+        let state = std::sync::Arc::new((
+            std::sync::atomic::AtomicBool::new(false),
+            std::sync::atomic::AtomicBool::new(false),
+            std::thread::current(),
+        ));
+        let cb_state = std::sync::Arc::clone(&state);
         let slice = self.staging_buf.slice(..byte_len);
-        let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
+            cb_state
+                .1
+                .store(res.is_ok(), std::sync::atomic::Ordering::Release);
+            cb_state
+                .0
+                .store(true, std::sync::atomic::Ordering::Release);
+            cb_state.2.unpark();
         });
-        let _ = backend.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .expect("wgpu map_async channel closed")
-            .expect("failed to map resident staging buffer");
-
-        let mapped = slice
-            .get_mapped_range()
-            .expect("failed to get mapped resident staging buffer range");
-        dst_bytes.copy_from_slice(&mapped[..dst_bytes.len()]);
-        drop(mapped);
-        self.staging_buf.unmap();
+        while !state.0.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = backend.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        assert!(
+            state.1.load(std::sync::atomic::Ordering::Acquire),
+            "failed to map resident staging buffer"
+        );
     }
 
-    /// Evaluates batched `f32` forward kinematics using resident GPU buffers without per-call allocations.
+    /// Evaluates batched `f32` forward kinematics using resident GPU buffers in a single encoder
+    /// submission and single staging map.
     pub fn forward_kinematics_resident(
         &self,
         backend: &WgpuBatchBackend,
@@ -2293,6 +2381,15 @@ impl GpuRobotContext {
             .queue
             .write_buffer(&self.q_buf, 0, bytemuck::cast_slice(q_batch));
 
+        let spheres_byte_len = std::mem::size_of_val(out_world_spheres) as u64;
+        let ees_byte_len = std::mem::size_of_val(out_ee_poses) as u64;
+        let ees_staging_off = (spheres_byte_len + 255) & !255;
+        let total_read_bytes = if ees_byte_len > 0 {
+            ees_staging_off + ees_byte_len
+        } else {
+            spheres_byte_len
+        };
+
         let mut encoder = backend
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2308,23 +2405,47 @@ impl GpuRobotContext {
             let workgroups = (batch_size as u32).div_ceil(64);
             cpass.dispatch_workgroups(workgroups, 1, 1);
         }
+        if backend.is_hardware_accelerated() {
+            if spheres_byte_len > 0 {
+                encoder.copy_buffer_to_buffer(
+                    &self.out_spheres_buf,
+                    0,
+                    &self.staging_buf,
+                    0,
+                    spheres_byte_len,
+                );
+            }
+            if ees_byte_len > 0 {
+                encoder.copy_buffer_to_buffer(
+                    &self.out_scalars_buf,
+                    0,
+                    &self.staging_buf,
+                    ees_staging_off,
+                    ees_byte_len,
+                );
+            }
+        }
         backend.queue.submit(Some(encoder.finish()));
 
         if backend.is_hardware_accelerated() {
-            let spheres_byte_len = std::mem::size_of_val(out_world_spheres) as u64;
-            let ees_byte_len = std::mem::size_of_val(out_ee_poses) as u64;
-            self.read_via_staging(
-                backend,
-                &self.out_spheres_buf,
-                spheres_byte_len,
-                bytemuck::cast_slice_mut(out_world_spheres),
-            );
-            self.read_via_staging(
-                backend,
-                &self.out_scalars_buf,
-                ees_byte_len,
-                bytemuck::cast_slice_mut(out_ee_poses),
-            );
+            if total_read_bytes > 0 {
+                self.map_staging_sync(backend, total_read_bytes);
+                let slice = self.staging_buf.slice(..total_read_bytes);
+                let mapped = slice
+                    .get_mapped_range()
+                    .expect("failed to get mapped resident staging buffer range");
+                if spheres_byte_len > 0 {
+                    bytemuck::cast_slice_mut::<_, u8>(out_world_spheres)
+                        .copy_from_slice(&mapped[..spheres_byte_len as usize]);
+                }
+                if ees_byte_len > 0 {
+                    let off = ees_staging_off as usize;
+                    bytemuck::cast_slice_mut::<_, u8>(out_ee_poses)
+                        .copy_from_slice(&mapped[off..off + ees_byte_len as usize]);
+                }
+                drop(mapped);
+                self.staging_buf.unmap();
+            }
         } else {
             let _ = backend.device.poll(wgpu::PollType::wait_indefinitely());
             CpuSimdBatchBackend.forward_kinematics_batch_f32(
@@ -2336,7 +2457,8 @@ impl GpuRobotContext {
         }
     }
 
-    /// Evaluates batched `f32` rollout collision costs using resident GPU buffers without per-call allocations.
+    /// Evaluates batched `f32` rollout collision costs using resident GPU buffers in a single
+    /// encoder submission and single staging map.
     pub fn collision_cost_resident(
         &self,
         backend: &WgpuBatchBackend,
@@ -2403,6 +2525,7 @@ impl GpuRobotContext {
             .queue
             .write_buffer(&self.q_buf, 0, bytemuck::cast_slice(q_batch));
 
+        let costs_byte_len = std::mem::size_of_val(out_costs) as u64;
         let mut encoder = backend
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2423,16 +2546,28 @@ impl GpuRobotContext {
             cpass.set_bind_group(1, &self.group1, &[]);
             cpass.dispatch_workgroups(workgroups, 1, 1);
         }
+        if backend.is_hardware_accelerated() && costs_byte_len > 0 {
+            encoder.copy_buffer_to_buffer(
+                &self.out_scalars_buf,
+                0,
+                &self.staging_buf,
+                0,
+                costs_byte_len,
+            );
+        }
         backend.queue.submit(Some(encoder.finish()));
 
         if backend.is_hardware_accelerated() {
-            let costs_byte_len = std::mem::size_of_val(out_costs) as u64;
-            self.read_via_staging(
-                backend,
-                &self.out_scalars_buf,
-                costs_byte_len,
-                bytemuck::cast_slice_mut(out_costs),
-            );
+            if costs_byte_len > 0 {
+                self.map_staging_sync(backend, costs_byte_len);
+                let slice = self.staging_buf.slice(..costs_byte_len);
+                let mapped = slice
+                    .get_mapped_range()
+                    .expect("failed to get mapped resident staging buffer range");
+                bytemuck::cast_slice_mut::<_, u8>(out_costs).copy_from_slice(&mapped);
+                drop(mapped);
+                self.staging_buf.unmap();
+            }
         } else {
             let _ = backend.device.poll(wgpu::PollType::wait_indefinitely());
             CpuSimdBatchBackend.collision_cost_batch_f32(
@@ -2952,8 +3087,17 @@ impl BatchMppiOptimizer {
         goal: &[f64],
         active_dofs: Option<&[bool]>,
     ) -> Vec<crate::robot::Configuration> {
-        self.optimize_with_trace_masked(backend, model, flat_model, esdf, start, goal, active_dofs)
-            .nominal
+        self.optimize_internal(
+            backend,
+            model,
+            flat_model,
+            esdf,
+            start,
+            goal,
+            active_dofs,
+            false,
+        )
+        .nominal
     }
 
     /// Optimizes a collision-avoiding trajectory and returns final candidate rollouts, costs,
@@ -2981,6 +3125,30 @@ impl BatchMppiOptimizer {
         start: &[f64],
         goal: &[f64],
         active_dofs: Option<&[bool]>,
+    ) -> MppiOptimizationTrace {
+        self.optimize_internal(
+            backend,
+            model,
+            flat_model,
+            esdf,
+            start,
+            goal,
+            active_dofs,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn optimize_internal<B: BatchRolloutBackend>(
+        &self,
+        backend: &B,
+        model: &MultiRobotModel,
+        flat_model: &FlatRobotModelF32,
+        esdf: Option<&EsdfGridF32>,
+        start: &[f64],
+        goal: &[f64],
+        active_dofs: Option<&[bool]>,
+        capture_trace: bool,
     ) -> MppiOptimizationTrace {
         let dof = model.dof();
         assert_eq!(start.len(), dof, "start configuration must match model DOF");
@@ -3183,18 +3351,22 @@ impl BatchMppiOptimizer {
         let nominal_configs = (0..h)
             .map(|t| crate::robot::Configuration::from_slice(&nominal[t * dof..(t + 1) * dof]))
             .collect();
-        let final_rollouts = (0..b_count)
-            .map(|b| {
-                let q_offset = b * h * dof;
-                (0..h)
-                    .map(|t| {
-                        crate::robot::Configuration::from_slice(
-                            &rollout_q[q_offset + t * dof..q_offset + (t + 1) * dof],
-                        )
-                    })
-                    .collect()
-            })
-            .collect();
+        let final_rollouts = if capture_trace {
+            (0..b_count)
+                .map(|b| {
+                    let q_offset = b * h * dof;
+                    (0..h)
+                        .map(|t| {
+                            crate::robot::Configuration::from_slice(
+                                &rollout_q[q_offset + t * dof..q_offset + (t + 1) * dof],
+                            )
+                        })
+                        .collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         MppiOptimizationTrace {
             nominal: nominal_configs,

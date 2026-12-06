@@ -33,6 +33,17 @@ Furthermore, [`crates/unrust-it/tests/zero_alloc_rt.rs`](../crates/unrust-it/tes
 4. **Resident GPU & Perception silent corruption**: `ResidentGpuBatchBackend` silently ignores updated ESDFs and modified sphere radii/margins (**C-5**); `DynamicVoxelGrid` truncates `f64` timestamps to `f32` (`128 s` ULP at Unix epoch) and fails DDA ray clearing from external Eye-to-Hand cameras (**C-6**).
 5. **Hot-path heap churn** in `CpuSimdBatchBackend::fk_8_wide` (3 `Vec`s per 8-wide chunk), `DynamicVoxelGrid::compute_dynamic_esdf_into` (`> 7,400` `Vec`s per 30 Hz tick), `sync_tracked_obstacles_to_scene` (up to 48 full BVH rebuilds per tick), and `apps/visualizer` per-frame CAD mesh re-tessellation (**H-4, H-5, H-6, H-9**).
 
+> **Historical Baseline Note**: This audit captures the pre-Phase-6 codebase snapshot as of 2026-12-06. Milestones **6A–6C** have since remediated the critical and high-priority items tracked below; **Milestone 6D** (schema consolidation, module splits, and crate hygiene) remains pending.
+
+### Phase 6 Remediation Status
+
+| Finding IDs | Summary | Milestone | Status |
+| :--- | :--- | :---: | :--- |
+| **C-3..C-7, H-7, H-11** | FFI validation, Lipschitz CCD bounds, GPU generation stamps, `DynamicVoxelGrid` epoch/slab DDA/`NaN`, `BatchIkSolver` bounds, `RoiClusterScratch::clone`, cyclic URDF/glTF & SRDF multi-DOF | **6A** | ✅ Resolved & Verified |
+| **C-1, C-2, H-1, H-2, H-8** | Full `nq`/`nv` separation (`PlanningGroup::v_indices`), Ackermann hard QP + post-box curvature clamp, priority DLS IK weights, `SO(2)`/`SE(3)` Lie-group trajectories, `LookaheadTrajectoryMonitor` orientation tolerance, worker heartbeat | **6B** | ✅ Resolved & Verified |
+| **H-3..H-6, H-8 (pad), H-9, M-1 (quat), M-4, L-2** | Zero-clone obstacle contacts, bounded CBF rows, cache-padded `TripleBuffer`, `RtBridgeCommandSink` SPSC ring, `alloc`+`dealloc` tests, fused `SmallVec`+`BatchReal` SIMD (with `Floating` quat fix), single-encoder atomic GPU readbacks + `wg_joints` shared memory + `GpuPlannerCache`, stack-first zero-alloc `DynamicVoxelGrid` EDT + `dirty` flag, batched `sync_tracked_obstacles_to_scene` + `scene_sync_epsilon`, $O(N)$ spatial-hash clustering, visualizer snapshot/mesh/camera caching | **6C** | ✅ Resolved & Verified |
+| **H-10, M-1 (margins/EE), M-2, M-3, M-5, L-1** | `StudioWorker` `CompileAndPlan` coalescing, `WorldSpec`/`WorkcellSpec` unification, `linalg.rs` consolidation, monolith splits, Joseph EKF, serde/legacy cleanup | **6D** | Pending |
+
 ---
 
 ## 2. Detailed Findings by Severity

@@ -2,11 +2,11 @@
 //! 3D picking, playback, and ACM matrix view building for the `egui` Studio UI.
 
 use crate::render::{
-    extract_render_scene_with_highlights, pick_entity_along_ray, ImportedFrameMarker, OrbitCamera,
-    OverlayFlags, PerceptionOverlayData, PickedEntity, RenderSceneData, SceneHighlights,
+    pick_entity_along_ray, ImportedFrameMarker, OrbitCamera, OverlayFlags, PerceptionOverlayData,
+    PickedEntity, RenderSceneData, SceneHighlights,
 };
 use crate::scene::{
-    arm_palette_color, build_imported_frame_markers, evaluate_frame_snapshot,
+    arm_palette_color, build_imported_frame_markers, evaluate_frame_snapshot_into,
     evaluate_imported_trajectory_set, preset_workcell, resolve_trajectory_set_for_workcell,
     sample_trajectory_set_for_workcell, workcell_spec_to_world_spec, world_spec_to_workcell_spec,
     ArmSpec, ArmTargetSpec, BuiltWorkcell, DirtyFlags, FrameSnapshot, ObstacleRole, ObstacleSpec,
@@ -488,16 +488,17 @@ impl StudioState {
     }
 
     pub fn refresh_pose_and_scene(&mut self) {
-        let dyn_obs: Vec<(ObstacleId, nalgebra::Isometry3<f64>)> = self
+        let dyn_obs: &[(ObstacleId, nalgebra::Isometry3<f64>)] = self
             .trajectory
             .as_ref()
             .and_then(|t| t.frames.get(self.current_frame_idx))
-            .map_or_else(Vec::new, |f| f.dynamic_obstacles.clone());
+            .map_or(&[], |f| f.dynamic_obstacles.as_slice());
 
-        let snap = evaluate_frame_snapshot(
+        let mut snap = self.last_snapshot.take().unwrap_or_default();
+        evaluate_frame_snapshot_into(
             &self.workcell,
             &self.current_q,
-            &dyn_obs,
+            dyn_obs,
             self.overlays.max_witnesses,
             if dyn_obs.is_empty() {
                 None
@@ -505,6 +506,7 @@ impl StudioState {
                 Some(&mut self.env_scratch)
             },
             &mut self.workspace,
+            &mut snap,
         );
 
         let mut highlights = build_scene_highlights(
@@ -517,7 +519,7 @@ impl StudioState {
         );
         highlights.imported_frames = self.imported_frame_markers.clone();
         highlights.perception = self.perception_overlay.clone();
-        self.render_scene = extract_render_scene_with_highlights(
+        crate::render::extract::extract_render_scene_with_highlights_into(
             &self.workcell,
             &self.spec,
             &snap,
@@ -525,6 +527,7 @@ impl StudioState {
             self.camera.eye_position(),
             &self.overlays,
             &highlights,
+            &mut self.render_scene,
         );
         self.last_snapshot = Some(snap);
         self.viewport_dirty = true;
@@ -1401,15 +1404,15 @@ impl StudioState {
         }
     }
 
-    pub fn live_distance_lookup(&self) -> HashMap<(String, String), f64> {
+    pub fn live_distance_lookup(&self) -> HashMap<(u64, u64), f64> {
         let mut map = HashMap::new();
         let Some(ref snap) = self.last_snapshot else {
             return map;
         };
+        map.reserve(snap.all_distances_below_cutoff.len());
         for &(pair, dist) in &snap.all_distances_below_cutoff {
-            let (ka, kb) = colliding_pair_to_keys(&self.workcell, &pair);
-            map.insert((ka.clone(), kb.clone()), dist);
-            map.insert((kb, ka), dist);
+            let key = canonical_pair_u64(&pair);
+            map.insert(key, dist);
         }
         map
     }
@@ -1418,15 +1421,21 @@ impl StudioState {
         &self,
         rk: &str,
         ck: &str,
-        live_map: &HashMap<(String, String), f64>,
+        live_map: &HashMap<(u64, u64), f64>,
     ) -> AcmCellInfo {
         let selected = self
             .acm_selected_pair
             .as_ref()
             .is_some_and(|(a, b)| (a == rk && b == ck) || (a == ck && b == rk));
-        let live_dist_mm = live_map
-            .get(&(rk.to_string(), ck.to_string()))
-            .map_or(-1000.0_f32, |d| (*d * 1000.0) as f32);
+        let live_dist_mm = match (
+            entity_key_to_u64(&self.workcell, rk),
+            entity_key_to_u64(&self.workcell, ck),
+        ) {
+            (Some(ka), Some(kb)) => live_map
+                .get(&ordered_pair_u64(ka, kb))
+                .map_or(-1000.0_f32, |d| (*d * 1000.0) as f32),
+            _ => -1000.0_f32,
+        };
 
         if rk == ck {
             return AcmCellInfo {
@@ -1696,6 +1705,68 @@ pub fn apply_cell_rule_to_spec(
             margin,
             activation_distance: activation,
         });
+    }
+}
+
+#[inline]
+fn encode_entity_u64(tag: u64, id: u32) -> u64 {
+    (tag << 56) | (id as u64)
+}
+
+#[inline]
+fn ordered_pair_u64(a: u64, b: u64) -> (u64, u64) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn canonical_pair_u64(pair: &CollidingPair) -> (u64, u64) {
+    match *pair {
+        CollidingPair::LinkToLink { link_a, link_b } => ordered_pair_u64(
+            encode_entity_u64(1, link_a.0 as u32),
+            encode_entity_u64(1, link_b.0 as u32),
+        ),
+        CollidingPair::LinkToObstacle { link, obstacle } => ordered_pair_u64(
+            encode_entity_u64(1, link.0 as u32),
+            encode_entity_u64(3, obstacle.0),
+        ),
+        CollidingPair::PayloadToObstacle {
+            payload, obstacle, ..
+        } => ordered_pair_u64(
+            encode_entity_u64(2, payload.0 as u32),
+            encode_entity_u64(3, obstacle.0),
+        ),
+        CollidingPair::PayloadToLink { payload, link, .. } => ordered_pair_u64(
+            encode_entity_u64(2, payload.0 as u32),
+            encode_entity_u64(1, link.0 as u32),
+        ),
+        CollidingPair::PayloadToPayload {
+            payload_a,
+            payload_b,
+            ..
+        } => ordered_pair_u64(
+            encode_entity_u64(2, payload_a.0 as u32),
+            encode_entity_u64(2, payload_b.0 as u32),
+        ),
+    }
+}
+
+fn entity_key_to_u64(workcell: &BuiltWorkcell, key: &str) -> Option<u64> {
+    if let Some(id_str) = key.strip_prefix("L:") {
+        let id: u16 = id_str.parse().ok()?;
+        Some(encode_entity_u64(1, id as u32))
+    } else if let Some(name) = key.strip_prefix("P:") {
+        workcell
+            .payload_by_name
+            .get(name)
+            .map(|pid| encode_entity_u64(2, pid.0 as u32))
+    } else if let Some(id_str) = key.strip_prefix("O:") {
+        let id: u32 = id_str.parse().ok()?;
+        Some(encode_entity_u64(3, id))
+    } else {
+        None
     }
 }
 

@@ -73,10 +73,13 @@ pub enum PipelineError {
 // Wait-Free SPSC Triple Buffer
 // ============================================================================
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 struct TripleBufferInner<T> {
-    slots: [UnsafeCell<T>; 3],
+    slots: [CachePadded<UnsafeCell<T>>; 3],
     /// Lower 2 bits hold the middle slot index in `0..3`; `DIRTY_BIT` flags an unread publish.
-    shared: AtomicU8,
+    shared: CachePadded<AtomicU8>,
 }
 
 // SAFETY: At all times `{producer.write_idx, shared & 0x03, consumer.read_idx}` form a permutation
@@ -111,8 +114,12 @@ impl<T: Send> TripleBuffer<T> {
 
     fn from_slots([s0, s1, s2]: [T; 3]) -> (TripleBufferProducer<T>, TripleBufferConsumer<T>) {
         let inner = Arc::new(TripleBufferInner {
-            slots: [UnsafeCell::new(s0), UnsafeCell::new(s1), UnsafeCell::new(s2)],
-            shared: AtomicU8::new(1),
+            slots: [
+                CachePadded(UnsafeCell::new(s0)),
+                CachePadded(UnsafeCell::new(s1)),
+                CachePadded(UnsafeCell::new(s2)),
+            ],
+            shared: CachePadded(AtomicU8::new(1)),
         });
         (
             TripleBufferProducer {
@@ -138,14 +145,14 @@ impl<T: Send> TripleBufferProducer<T> {
     #[inline]
     pub fn write_slot(&mut self) -> &mut T {
         // SAFETY: `write_idx` is exclusively owned by this producer until `publish()`.
-        unsafe { &mut *self.inner.slots[self.write_idx as usize].get() }
+        unsafe { &mut *self.inner.slots[self.write_idx as usize].0.get() }
     }
 
     /// Publishes the current write slot atomically for the consumer and acquires a fresh write slot.
     #[inline]
     pub fn publish(&mut self) {
         let new_shared = (self.write_idx & SLOT_MASK) | DIRTY_BIT;
-        let prev = self.inner.shared.swap(new_shared, Ordering::AcqRel);
+        let prev = self.inner.shared.0.swap(new_shared, Ordering::AcqRel);
         self.write_idx = prev & SLOT_MASK;
     }
 }
@@ -163,13 +170,14 @@ impl<T: Send> TripleBufferConsumer<T> {
     /// 1 kHz hard-RT loops. Returns `true` when a newly published slot was acquired.
     #[inline]
     pub fn try_acquire_latest(&mut self) -> bool {
-        let cur = self.inner.shared.load(Ordering::Relaxed);
+        let cur = self.inner.shared.0.load(Ordering::Relaxed);
         if (cur & DIRTY_BIT) == 0 {
             return false;
         }
         let prev = self
             .inner
             .shared
+            .0
             .swap(self.read_idx & SLOT_MASK, Ordering::AcqRel);
         self.read_idx = prev & SLOT_MASK;
         true
@@ -179,7 +187,7 @@ impl<T: Send> TripleBufferConsumer<T> {
     #[inline]
     pub fn latest(&self) -> &T {
         // SAFETY: `read_idx` is exclusively owned by this consumer until swapped in `try_acquire_latest()`.
-        unsafe { &*self.inner.slots[self.read_idx as usize].get() }
+        unsafe { &*self.inner.slots[self.read_idx as usize].0.get() }
     }
 }
 
@@ -1742,6 +1750,7 @@ impl SplitPipeline {
                     let mut need_replan = false;
                     let mut publish_new_packet = false;
                     let mut fallback_hold = false;
+                    let mut newly_published_plan_id: Option<u64> = None;
 
                     if let Some(ref goal) = current_goal {
                         let status = monitor
@@ -1792,12 +1801,7 @@ impl SplitPipeline {
                                     ) {
                                         Ok(traj) => {
                                             active_traj = Some(traj);
-                                            worker_stats
-                                                .replan_count
-                                                .fetch_add(1, Ordering::AcqRel);
-                                            worker_stats
-                                                .latest_plan_id
-                                                .store(plan_id, Ordering::Release);
+                                            newly_published_plan_id = Some(plan_id);
                                             publish_new_packet = true;
                                         }
                                         Err(_) => {
@@ -1848,6 +1852,10 @@ impl SplitPipeline {
                             slot.trajectory = traj.clone();
                         }
                         packet_tx.publish();
+                        if let Some(pid) = newly_published_plan_id {
+                            worker_stats.replan_count.fetch_add(1, Ordering::AcqRel);
+                            worker_stats.latest_plan_id.store(pid, Ordering::Release);
+                        }
                         worker_stats
                             .published_packets
                             .fetch_add(1, Ordering::AcqRel);

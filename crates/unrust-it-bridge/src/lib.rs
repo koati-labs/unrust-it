@@ -12,8 +12,12 @@
 use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use parry3d::shape::SharedShape;
 use serde::{Deserialize, Serialize};
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::Duration;
 use thiserror::Error;
 use unrust_it::pipeline::{CommandSink, PerceptionIngest, PipelineError};
 use unrust_it::{ObstacleHandle, WorldScene};
@@ -318,12 +322,21 @@ impl<T: TransportBackend> PerceptionIngest for BridgePerceptionIngest<T> {
     }
 }
 
+#[derive(Serialize)]
+struct JointStateMsgRef<'a> {
+    stamp_s: f64,
+    names: &'a [String],
+    position: &'a [f64],
+    velocity: &'a [f64],
+}
+
 /// [`CommandSink`] stage that publishes robot joint commands as [`JointStateMsg`] onto a
 /// [`TransportBackend`] (ROS 2 / Zenoh).
 pub struct BridgeCommandSink<T: TransportBackend> {
     transport: T,
     topic: String,
     joint_names: Vec<String>,
+    json_buf: Vec<u8>,
     published_count: u64,
 }
 
@@ -334,8 +347,108 @@ impl<T: TransportBackend> BridgeCommandSink<T> {
             transport,
             topic: topic.into(),
             joint_names,
+            json_buf: Vec::with_capacity(1024),
             published_count: 0,
         }
+    }
+
+    /// Spawns a dedicated publisher thread backed by a lock-free SPSC ring buffer so the 1 kHz
+    /// [`RtBridgeCommandSink::send_command`] path performs zero heap allocations and zero mutexes.
+    pub fn spawn_rt(
+        transport: T,
+        topic: impl Into<String>,
+        joint_names: Vec<String>,
+        ring_capacity: usize,
+        nq: usize,
+        nv: usize,
+    ) -> Result<(RtBridgeCommandSink, BridgePublisherHandle), BridgeError>
+    where
+        T: 'static,
+    {
+        let cap = ring_capacity.max(8);
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(UnsafeCell::new(BridgeRingSlot {
+                stamp_s: 0.0,
+                q: vec![0.0; nq],
+                dq: vec![0.0; nv],
+            }));
+        }
+        let shared = Arc::new(BridgeSpscRing {
+            slots,
+            capacity: cap,
+            head: CachePadded(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
+            dropped_count: AtomicUsize::new(0),
+            published_count: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+        });
+
+        let topic = topic.into();
+        let worker_shared = Arc::clone(&shared);
+        let thread_name = "unrust-it-bridge-pub".to_string();
+        let join = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let mut json_buf = Vec::with_capacity(1024);
+                loop {
+                    let mut drained_any = false;
+                    loop {
+                        let tail = worker_shared.tail.0.load(Ordering::Relaxed);
+                        let head = worker_shared.head.0.load(Ordering::Acquire);
+                        if tail == head {
+                            break;
+                        }
+                        drained_any = true;
+                        let idx = tail % worker_shared.capacity;
+                        // SAFETY: SPSC protocol guarantees only this consumer reads `[tail]`.
+                        let slot = unsafe { &*worker_shared.slots[idx].get() };
+                        json_buf.clear();
+                        let msg = JointStateMsgRef {
+                            stamp_s: slot.stamp_s,
+                            names: &joint_names,
+                            position: &slot.q,
+                            velocity: &slot.dq,
+                        };
+                        if serde_json::to_writer(&mut json_buf, &msg).is_ok() {
+                            let _ = transport.publish(&topic, &json_buf);
+                            worker_shared.published_count.fetch_add(1, Ordering::AcqRel);
+                        }
+                        worker_shared
+                            .tail
+                            .0
+                            .store(tail.wrapping_add(1), Ordering::Release);
+                    }
+
+                    if worker_shared.shutdown.load(Ordering::Acquire) {
+                        // Drain one final time in case producer pushed concurrently before shutdown
+                        let tail = worker_shared.tail.0.load(Ordering::Relaxed);
+                        let head = worker_shared.head.0.load(Ordering::Acquire);
+                        if tail == head {
+                            break;
+                        }
+                        continue;
+                    }
+                    if !drained_any {
+                        thread::park_timeout(Duration::from_millis(2));
+                    }
+                }
+            })
+            .map_err(|e| BridgeError::Transport(format!("failed to spawn bridge publisher: {e}")))?;
+
+        let worker_thread = join.thread().clone();
+        Ok((
+            RtBridgeCommandSink {
+                shared: Arc::clone(&shared),
+                worker_thread,
+                nq,
+                nv,
+            },
+            BridgePublisherHandle {
+                shared,
+                join: Some(join),
+            },
+        ))
     }
 
     /// Number of command messages published so far.
@@ -353,18 +466,125 @@ impl<T: TransportBackend> CommandSink for BridgeCommandSink<T> {
         dq: &[f64],
         _dt: f64,
     ) -> Result<(), PipelineError> {
-        let msg = JointStateMsg {
+        self.json_buf.clear();
+        let msg = JointStateMsgRef {
             stamp_s: time_s,
-            names: self.joint_names.clone(),
-            position: q.to_vec(),
-            velocity: dq.to_vec(),
+            names: &self.joint_names,
+            position: q,
+            velocity: dq,
         };
-        let bytes = serde_json::to_vec(&msg).map_err(|e| PipelineError::Stage(e.to_string()))?;
+        serde_json::to_writer(&mut self.json_buf, &msg)
+            .map_err(|e| PipelineError::Stage(e.to_string()))?;
         self.transport
-            .publish(&self.topic, &bytes)
+            .publish(&self.topic, &self.json_buf)
             .map_err(|e| PipelineError::Stage(e.to_string()))?;
         self.published_count += 1;
         Ok(())
+    }
+}
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+struct BridgeRingSlot {
+    stamp_s: f64,
+    q: Vec<f64>,
+    dq: Vec<f64>,
+}
+
+struct BridgeSpscRing {
+    slots: Vec<UnsafeCell<BridgeRingSlot>>,
+    capacity: usize,
+    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
+    dropped_count: AtomicUsize,
+    published_count: AtomicUsize,
+    shutdown: AtomicBool,
+}
+
+// SAFETY: Slots indexed by `[tail..head)` are exclusively written by `RtBridgeCommandSink` at `head`
+// before advancing `head` with `Release`, and exclusively read by the single publisher thread at `tail`
+// after acquiring `head` with `Acquire`.
+unsafe impl Send for BridgeSpscRing {}
+unsafe impl Sync for BridgeSpscRing {}
+
+/// Allocation-free, lock-free [`CommandSink`] enqueueing joint state commands to a background
+/// [`BridgePublisherHandle`] thread over a pre-allocated SPSC ring buffer.
+pub struct RtBridgeCommandSink {
+    shared: Arc<BridgeSpscRing>,
+    worker_thread: Thread,
+    nq: usize,
+    nv: usize,
+}
+
+impl CommandSink for RtBridgeCommandSink {
+    fn send_command(
+        &mut self,
+        time_s: f64,
+        q: &[f64],
+        dq: &[f64],
+        _dt: f64,
+    ) -> Result<(), PipelineError> {
+        let head = self.shared.head.0.load(Ordering::Relaxed);
+        let tail = self.shared.tail.0.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= self.shared.capacity {
+            self.shared.dropped_count.fetch_add(1, Ordering::Relaxed);
+            self.worker_thread.unpark();
+            return Ok(());
+        }
+        let idx = head % self.shared.capacity;
+        // SAFETY: SPSC protocol guarantees `head` is outside consumer range `[tail..head)`.
+        let slot = unsafe { &mut *self.shared.slots[idx].get() };
+        slot.stamp_s = time_s;
+        let q_len = slot.q.len().min(self.nq).min(q.len());
+        let dq_len = slot.dq.len().min(self.nv).min(dq.len());
+        slot.q[..q_len].copy_from_slice(&q[..q_len]);
+        slot.dq[..dq_len].copy_from_slice(&dq[..dq_len]);
+        self.shared
+            .head
+            .0
+            .store(head.wrapping_add(1), Ordering::Release);
+        self.worker_thread.unpark();
+        Ok(())
+    }
+}
+
+/// Handle managing the background serializer/publisher thread spawned by [`BridgeCommandSink::spawn_rt`].
+pub struct BridgePublisherHandle {
+    shared: Arc<BridgeSpscRing>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl BridgePublisherHandle {
+    /// Total messages serialized and published by the background thread.
+    #[inline]
+    pub fn published_count(&self) -> usize {
+        self.shared.published_count.load(Ordering::Acquire)
+    }
+
+    /// Number of RT ticks dropped due to ring overflow.
+    #[inline]
+    pub fn dropped_count(&self) -> usize {
+        self.shared.dropped_count.load(Ordering::Acquire)
+    }
+
+    /// Signals the background publisher thread to flush queued commands and exit cleanly.
+    pub fn shutdown(mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        if let Some(j) = self.join.take() {
+            j.thread().unpark();
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for BridgePublisherHandle {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        if let Some(j) = self.join.take() {
+            j.thread().unpark();
+            let _ = j.join();
+        }
     }
 }
 
@@ -451,5 +671,39 @@ mod tests {
             .expect("command published to Zenoh topic");
         assert_eq!(first_cmd.position.len(), dof);
         assert_eq!(first_cmd.velocity.len(), dof);
+    }
+
+    #[test]
+    fn rt_bridge_command_sink_delivers_nq_nv_via_spsc_ring() {
+        let transport = LoopbackTransport::new();
+        let (mut rt_sink, pub_handle) = BridgeCommandSink::spawn_rt(
+            transport.clone(),
+            "unrust/nq_nv/cmd",
+            (0..8).map(|i| format!("v{i}")).collect(),
+            32,
+            9,
+            8,
+        )
+        .expect("spawn RT bridge sink");
+
+        let q = vec![0.1, -0.2, 0.5, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let dq = vec![0.3, -0.1, 0.2, -0.2, 0.1, 0.0, 0.15, -0.05];
+        for step in 0..10 {
+            rt_sink
+                .send_command((step as f64) * 0.001, &q, &dq, 0.001)
+                .unwrap();
+        }
+        pub_handle.shutdown();
+
+        let mut recv = Vec::new();
+        while let Some(msg) = transport
+            .try_recv_json::<JointStateMsg>("unrust/nq_nv/cmd")
+            .unwrap()
+        {
+            assert_eq!(msg.position.len(), 9);
+            assert_eq!(msg.velocity.len(), 8);
+            recv.push(msg);
+        }
+        assert_eq!(recv.len(), 10);
     }
 }

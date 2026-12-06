@@ -10,10 +10,10 @@ use std::f64::consts::PI;
 use unrust_it::{
     AllowedCollisionMatrix, AttachedPayload, CbfSafetyFilter, ClosedChainGraspConstraint,
     CollisionEnvironment, Configuration, CubicSplinePath, GeometryTier, JerkLimitedTrajectory,
-    JointLimit, LinkGeometry, LookaheadTrajectoryMonitor, MultiRobotModel, NullPerception,
-    PipelineGoal, ReactiveServoConfig, ReactiveServoController, RingCommandSink, RobotId,
-    RrtGlobalPlannerStage, ServoTarget, SplitPipeline, SplitPipelineConfig,
-    ToppraParameterizerStage, ToppraTrajectory, WorldScene,
+    JointLimit, JointType, KinodynamicLimits, LinkGeometry, LookaheadTrajectoryMonitor,
+    MultiRobotModel, NullPerception, PipelineGoal, PlanarDrive, ReactiveServoConfig,
+    ReactiveServoController, RingCommandSink, RobotId, RrtGlobalPlannerStage, ServoTarget,
+    SplitPipeline, SplitPipelineConfig, ToppraParameterizerStage, ToppraTrajectory, WorldScene,
 };
 
 struct CountingAlloc;
@@ -21,6 +21,7 @@ struct CountingAlloc;
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static DEALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
@@ -34,6 +35,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = COUNTING.try_with(|active| {
+            if active.get() {
+                let _ = DEALLOC_COUNT.try_with(|n| n.set(n.get() + 1));
+            }
+        });
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -52,11 +58,20 @@ static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 fn assert_zero_allocs<F: FnMut()>(label: &str, mut f: F) {
     ALLOC_COUNT.with(|n| n.set(0));
+    DEALLOC_COUNT.with(|n| n.set(0));
     COUNTING.with(|active| active.set(true));
     f();
     COUNTING.with(|active| active.set(false));
-    let count = ALLOC_COUNT.with(|n| n.get());
-    assert_eq!(count, 0, "{label} performed {count} unexpected heap allocations");
+    let allocs = ALLOC_COUNT.with(|n| n.get());
+    let deallocs = DEALLOC_COUNT.with(|n| n.get());
+    assert_eq!(
+        allocs, 0,
+        "{label} performed {allocs} unexpected heap allocations (deallocs={deallocs})"
+    );
+    assert_eq!(
+        deallocs, 0,
+        "{label} performed {deallocs} unexpected heap deallocations"
+    );
 }
 
 fn build_workcell() -> (
@@ -436,5 +451,174 @@ fn split_pipeline_rt_tick_performs_zero_heap_allocations() {
         "expected RT tick to wait-free acquire newly published control packet"
     );
 
+    planner.shutdown();
+}
+
+#[test]
+fn nq_nv_payload_and_dense_obstacles_perform_zero_heap_allocs_and_deallocs() {
+    let mut model = MultiRobotModel::new();
+    let (chassis, _, _) = model
+        .add_mobile_base(
+            RobotId(0),
+            "agv",
+            Isometry3::translation(0.0, 0.0, 0.15),
+            PlanarDrive::DiffDrive,
+            JointLimit::new(-6.0, 6.0),
+            1.5,
+            0.25,
+        )
+        .unwrap();
+
+    let mut cur_parent = chassis;
+    let mut cur_frame = unrust_it::FrameId::WORLD;
+    let arm_axes = [
+        Vector3::z(),
+        Vector3::y(),
+        Vector3::y(),
+        Vector3::z(),
+        Vector3::y(),
+        Vector3::z(),
+    ];
+    for (idx, axis) in arm_axes.into_iter().enumerate() {
+        let origin = if idx == 0 {
+            Isometry3::translation(0.10, 0.0, 0.12)
+        } else {
+            Isometry3::translation(0.0, 0.0, 0.18)
+        };
+        let (lid, _, fid) = model
+            .add_link_and_joint(
+                RobotId(0),
+                format!("link_{idx}"),
+                format!("j_{idx}"),
+                Some(cur_parent),
+                origin,
+                JointType::Revolute {
+                    axis: UnitVector3::new_normalize(axis),
+                },
+                Some(KinodynamicLimits::from_position(JointLimit::new(-PI, PI))),
+                0.04,
+            )
+            .unwrap();
+        cur_parent = lid;
+        cur_frame = fid;
+    }
+    let ee_frame = model
+        .add_fixed_frame("ee_tcp", cur_frame, Isometry3::translation(0.0, 0.0, 0.08))
+        .unwrap();
+    assert_eq!(model.nq(), 9);
+    assert_eq!(model.nv(), 8);
+
+    let mut env = CollisionEnvironment::new();
+    for link in model.links() {
+        env.set_link_geometry(
+            link.id,
+            LinkGeometry::from_shape(
+                Isometry3::identity(),
+                SharedShape::new(Ball::new(link.bounding_radius)),
+            ),
+        );
+    }
+    env.set_acm(AllowedCollisionMatrix::from_model(&model));
+
+    // Attach a compound payload (2 convex shapes)
+    let tool_geom = LinkGeometry::from_compound(
+        vec![
+            (
+                Isometry3::translation(0.0, 0.04, 0.06),
+                SharedShape::new(Cuboid::new(ParryVec::new(0.02, 0.01, 0.04))),
+            ),
+            (
+                Isometry3::translation(0.0, -0.04, 0.06),
+                SharedShape::new(Cuboid::new(ParryVec::new(0.02, 0.01, 0.04))),
+            ),
+        ],
+        vec![],
+    );
+    env.attach_payload(
+        AttachedPayload::new(
+            "compound_gripper",
+            cur_parent,
+            Isometry3::identity(),
+            tool_geom,
+        )
+        .with_touch_links(vec![cur_parent]),
+    );
+
+    // Populate 72 obstacles (> 64) near the mobile manipulator workspace
+    for i in 0..72 {
+        let angle = (i as f64) * 0.25;
+        let r = 0.55 + ((i % 4) as f64) * 0.20;
+        let z = 0.25 + ((i % 5) as f64) * 0.15;
+        env.add_obstacle(
+            SharedShape::new(Ball::new(0.08)),
+            Isometry3::translation(r * angle.cos(), r * angle.sin(), z),
+        );
+    }
+
+    let q = [0.0, 0.0, 0.2, 0.1, 0.4, -0.5, 0.0, 0.3, 0.0];
+    let dq = [0.0; 8];
+    let mut ws = env.create_workspace(&model);
+    let mut witnesses = Vec::with_capacity(256);
+
+    // Warm up query_signed_distances once, then verify 0 allocs & 0 deallocs across 72 obstacles
+    env.query_signed_distances(&model, &q, 1.5, GeometryTier::Convex, &mut ws, &mut witnesses)
+        .unwrap();
+    assert!(
+        witnesses.len() > 64,
+        "expected > 64 witnesses for dense scene, got {}",
+        witnesses.len()
+    );
+    assert_zero_allocs("query_signed_distances (nq!=nv + payload + 72 obstacles)", || {
+        env.query_signed_distances(&model, &q, 1.5, GeometryTier::Convex, &mut ws, &mut witnesses)
+            .unwrap();
+    });
+
+    let mut ctrl = ReactiveServoController::new(
+        &model,
+        &env,
+        ReactiveServoConfig {
+            safety_margin: 0.02,
+            cbf_activation_distance: 0.40,
+            ..Default::default()
+        },
+    );
+    let mut dq_cmd = [0.0; 8];
+    let targets = [ServoTarget::twist(
+        ee_frame,
+        nalgebra::SVector::<f64, 6>::new(0.1, 0.05, 0.0, 0.0, 0.0, 0.1),
+    )];
+    ctrl.step(&model, &env, &q, &dq, &targets, None, &mut dq_cmd)
+        .unwrap();
+    assert_zero_allocs("ReactiveServoController::step (nq!=nv + payload + 72 obstacles)", || {
+        ctrl.step(&model, &env, &q, &dq, &targets, None, &mut dq_cmd)
+            .unwrap();
+    });
+
+    // Full SplitPipeline RT tick on DiffDrive nq=9, nv=8
+    let scene = WorldScene::new(model.clone(), env.clone());
+    let filter = CbfSafetyFilter::new(&model, &env, ReactiveServoConfig::default(), 6.0);
+    let sink = RingCommandSink::with_capacity_nq_nv(64, model.nq(), model.nv());
+    let (mut rt, planner) = SplitPipeline::spawn(
+        scene,
+        Configuration::from_slice(&q),
+        NullPerception,
+        LookaheadTrajectoryMonitor::default(),
+        RrtGlobalPlannerStage::default(),
+        ToppraParameterizerStage::default(),
+        filter,
+        sink,
+        SplitPipelineConfig {
+            planner_period: std::time::Duration::from_millis(5),
+            integrate_state: true,
+            clamp_to_limits: true,
+        },
+    )
+    .unwrap();
+    rt.tick(0.001).unwrap();
+    assert_zero_allocs("SplitPipeline::rt.tick (DiffDrive nq=9, nv=8)", || {
+        for _ in 0..20 {
+            rt.tick(0.001).unwrap();
+        }
+    });
     planner.shutdown();
 }

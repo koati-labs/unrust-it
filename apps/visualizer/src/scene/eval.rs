@@ -15,7 +15,7 @@ use unrust_it::{
 };
 
 #[cfg(feature = "gpu-compute")]
-use unrust_it::WgpuBatchBackend;
+use unrust_it::{FlatRobotModelF32, ResidentGpuBatchBackend, WgpuBatchBackend};
 
 /// Stage annotation along a recorded trajectory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,15 +88,32 @@ pub struct FrameSnapshot {
     pub min_clearance: f64,
 }
 
-/// Evaluates forward kinematics and `GeometryTier::Convex` signed-distance witnesses at `q`.
-pub fn evaluate_frame_snapshot(
+impl Default for FrameSnapshot {
+    fn default() -> Self {
+        Self {
+            q: Vec::new(),
+            link_poses: Vec::new(),
+            tcp_poses: Vec::new(),
+            payload_poses: Vec::new(),
+            obstacle_poses: Vec::new(),
+            witnesses: Vec::new(),
+            all_distances_below_cutoff: Vec::new(),
+            min_clearance: 0.5,
+        }
+    }
+}
+
+/// Evaluates forward kinematics and `GeometryTier::Convex` signed-distance witnesses at `q`,
+/// reusing `out`'s existing allocations in place.
+pub fn evaluate_frame_snapshot_into(
     workcell: &BuiltWorkcell,
     q: &[f64],
     dynamic_obstacles: &[(ObstacleId, Isometry3<f64>)],
     max_witnesses: usize,
     env_scratch: Option<&mut CollisionEnvironment>,
     ws: &mut CollisionWorkspace,
-) -> FrameSnapshot {
+    out: &mut FrameSnapshot,
+) {
     let mut temp_env;
     let env_ref: &CollisionEnvironment = if dynamic_obstacles.is_empty() {
         &workcell.env
@@ -113,60 +130,104 @@ pub fn evaluate_frame_snapshot(
         &temp_env
     };
 
-    let mut witnesses_raw = Vec::new();
+    out.witnesses.clear();
     let _ = env_ref.query_signed_distances(
         &workcell.model,
         q,
         0.50,
         GeometryTier::Convex,
         ws,
-        &mut witnesses_raw,
+        &mut out.witnesses,
     );
 
-    let link_poses = ws.transforms.link_poses().to_vec();
-    let tcp_poses: Vec<Isometry3<f64>> = workcell
-        .arms
-        .iter()
-        .map(|arm| *ws.transforms.frame_pose(arm.tcp_frame))
-        .collect();
-    let payload_poses: Vec<Isometry3<f64>> = env_ref
-        .attached_payloads()
-        .iter()
-        .map(|p| ws.transforms.link_pose(p.parent_link) * p.local_pose)
-        .collect();
-    let obstacle_poses: Vec<(ObstacleId, Isometry3<f64>)> = env_ref
-        .obstacles
-        .iter()
-        .enumerate()
-        .map(|(idx, obs)| (ObstacleId(idx as u32), obs.pose))
-        .collect();
+    out.q.clear();
+    out.q.extend_from_slice(q);
 
-    witnesses_raw.sort_by(|a, b| a.signed_distance.total_cmp(&b.signed_distance));
-    let min_clearance = witnesses_raw
-        .first()
-        .map_or(0.5, |w| w.signed_distance);
-    let all_distances_below_cutoff = witnesses_raw
-        .iter()
-        .map(|w| (w.pair, w.signed_distance))
-        .collect();
-    witnesses_raw.truncate(max_witnesses);
+    out.link_poses.clear();
+    out.link_poses.extend_from_slice(ws.transforms.link_poses());
 
-    FrameSnapshot {
-        q: q.to_vec(),
-        link_poses,
-        tcp_poses,
-        payload_poses,
-        obstacle_poses,
-        witnesses: witnesses_raw,
-        all_distances_below_cutoff,
-        min_clearance,
-    }
+    out.tcp_poses.clear();
+    out.tcp_poses.extend(
+        workcell
+            .arms
+            .iter()
+            .map(|arm| *ws.transforms.frame_pose(arm.tcp_frame)),
+    );
+
+    out.payload_poses.clear();
+    out.payload_poses.extend(
+        env_ref
+            .attached_payloads()
+            .iter()
+            .map(|p| ws.transforms.link_pose(p.parent_link) * p.local_pose),
+    );
+
+    out.obstacle_poses.clear();
+    out.obstacle_poses.extend(
+        env_ref
+            .obstacles
+            .iter()
+            .enumerate()
+            .map(|(idx, obs)| (ObstacleId(idx as u32), obs.pose)),
+    );
+
+    out.witnesses
+        .sort_by(|a, b| a.signed_distance.total_cmp(&b.signed_distance));
+    out.min_clearance = out.witnesses.first().map_or(0.5, |w| w.signed_distance);
+
+    out.all_distances_below_cutoff.clear();
+    out.all_distances_below_cutoff
+        .extend(out.witnesses.iter().map(|w| (w.pair, w.signed_distance)));
+    out.witnesses.truncate(max_witnesses);
+}
+
+/// Evaluates forward kinematics and `GeometryTier::Convex` signed-distance witnesses at `q`.
+pub fn evaluate_frame_snapshot(
+    workcell: &BuiltWorkcell,
+    q: &[f64],
+    dynamic_obstacles: &[(ObstacleId, Isometry3<f64>)],
+    max_witnesses: usize,
+    env_scratch: Option<&mut CollisionEnvironment>,
+    ws: &mut CollisionWorkspace,
+) -> FrameSnapshot {
+    let mut out = FrameSnapshot::default();
+    evaluate_frame_snapshot_into(
+        workcell,
+        q,
+        dynamic_obstacles,
+        max_witnesses,
+        env_scratch,
+        ws,
+        &mut out,
+    );
+    out
+}
+
+/// Cached GPU compute backend and resident robot buffers reused across replans of the same workcell.
+#[derive(Default)]
+pub struct GpuPlannerCache {
+    #[cfg(feature = "gpu-compute")]
+    backend: Option<Arc<WgpuBatchBackend>>,
+    #[cfg(feature = "gpu-compute")]
+    resident: Option<(u64, ResidentGpuBatchBackend)>,
+    #[cfg(feature = "gpu-compute")]
+    init_failed: bool,
 }
 
 /// Executes the planner configured in `spec` against `workcell`.
 pub fn run_planner_sync(
     workcell: &BuiltWorkcell,
     spec: &WorkcellSpec,
+) -> Result<PlaybackTrajectory, String> {
+    run_planner_sync_cached(workcell, spec, None)
+}
+
+/// Executes the planner configured in `spec` against `workcell`, optionally reusing cached resident GPU buffers.
+#[cfg_attr(not(feature = "gpu-compute"), allow(unused_variables))]
+pub fn run_planner_sync_cached(
+    workcell: &BuiltWorkcell,
+    spec: &WorkcellSpec,
+    gpu_cache: Option<&mut GpuPlannerCache>,
 ) -> Result<PlaybackTrajectory, String> {
     let t_start = Instant::now();
 
@@ -176,8 +237,51 @@ pub fn run_planner_sync(
             PlannerSpec::TwoStageProximity { .. } | PlannerSpec::BatchMppiEsdf { .. },
             ComputeBackendChoice::AutoGpu,
         ) => {
-            if workcell.model.num_links() <= 64 {
-                if let Ok(gpu) = WgpuBatchBackend::new() {
+            if workcell.model.num_links() <= 128 {
+                if let Some(cache) = gpu_cache {
+                    if cache.backend.is_none() && !cache.init_failed {
+                        match WgpuBatchBackend::new() {
+                            Ok(b) if b.is_hardware_accelerated() => {
+                                cache.backend = Some(Arc::new(b));
+                            }
+                            _ => {
+                                cache.init_failed = true;
+                            }
+                        }
+                    }
+                    if let Some(backend_arc) = &cache.backend {
+                        let needs_rebuild = cache
+                            .resident
+                            .as_ref()
+                            .is_none_or(|(rev, _)| *rev != workcell.revision);
+                        if needs_rebuild {
+                            let flat = FlatRobotModelF32::compile(&workcell.model, &workcell.env);
+                            let resident = ResidentGpuBatchBackend::new(
+                                Arc::clone(backend_arc),
+                                flat,
+                                Some(workcell.esdf.clone()),
+                                4096,
+                            );
+                            cache.resident = Some((workcell.revision, resident));
+                        }
+                        if let Some((_, resident)) = &cache.resident {
+                            (
+                                execute_with_backend(resident, workcell, spec, t_start)?,
+                                "wgpu GPU Compute (Resident)",
+                            )
+                        } else {
+                            (
+                                execute_with_backend(&CpuSimdBatchBackend, workcell, spec, t_start)?,
+                                "CPU SIMD f32x8",
+                            )
+                        }
+                    } else {
+                        (
+                            execute_with_backend(&CpuSimdBatchBackend, workcell, spec, t_start)?,
+                            "CPU SIMD f32x8",
+                        )
+                    }
+                } else if let Ok(gpu) = WgpuBatchBackend::new() {
                     if gpu.is_hardware_accelerated() {
                         (
                             execute_with_backend(&gpu, workcell, spec, t_start)?,
@@ -198,7 +302,7 @@ pub fn run_planner_sync(
             } else {
                 (
                     execute_with_backend(&CpuSimdBatchBackend, workcell, spec, t_start)?,
-                    "CPU SIMD f32x8 (>64 links fallback)",
+                    "CPU SIMD f32x8 (>128 links fallback)",
                 )
             }
         }

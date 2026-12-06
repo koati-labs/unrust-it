@@ -62,6 +62,8 @@ struct FlatEndEffector {
 @group(1) @binding(0) var<storage, read> self_pairs: array<FlatSpherePair>;
 @group(1) @binding(1) var<storage, read> esdf_distances: array<f32>;
 
+var<workgroup> wg_joints: array<FlatJoint, 128>;
+
 fn quat_mul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(
         a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
@@ -129,7 +131,18 @@ fn sample_esdf_distance(p: vec3<f32>) -> f32 {
 }
 
 @compute @workgroup_size(64)
-fn fk_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn fk_main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    for (var base: u32 = 0u; base < params.num_links; base = base + 64u) {
+        let idx = base + lid.x;
+        if (idx < params.num_links) {
+            wg_joints[idx] = joints[idx];
+        }
+    }
+    workgroupBarrier();
+
     let b = gid.x;
     if (b >= params.batch_size) {
         return;
@@ -140,7 +153,7 @@ fn fk_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q_offset = b * params.dof;
 
     for (var j_idx: u32 = 0u; j_idx < params.num_links; j_idx = j_idx + 1u) {
-        let joint = joints[j_idx];
+        let joint = wg_joints[j_idx];
         var p_t = vec3<f32>(0.0);
         var p_q = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         if (joint.parent_link != 0xffffffffu) {

@@ -1,7 +1,10 @@
 //! Background worker thread for non-blocking scene compilation and motion planning
 //! with monotonic generation IDs and mailbox coalescing.
 
-use crate::scene::{run_planner_sync, BuiltWorkcell, DirtyFlags, PlaybackTrajectory, WorkcellSpec};
+use crate::scene::{
+    run_planner_sync_cached, BuiltWorkcell, DirtyFlags, GpuPlannerCache, PlaybackTrajectory,
+    WorkcellSpec,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -128,6 +131,7 @@ fn worker_loop(
     latest_gen: Arc<AtomicU64>,
     wakeup: Option<WakeupCallback>,
 ) {
+    let mut gpu_cache = GpuPlannerCache::default();
     while let Ok(mut cmd) = cmd_rx.recv() {
         // Coalesce burst slider/control edits by keeping ONLY the newest queued command
         while let Ok(newer) = cmd_rx.try_recv() {
@@ -192,7 +196,15 @@ fn worker_loop(
                     },
                 );
 
-                run_plan_and_emit(gen, &compiled, &spec, &latest_gen, &event_tx, &wakeup);
+                run_plan_and_emit(
+                    gen,
+                    &compiled,
+                    &spec,
+                    &mut gpu_cache,
+                    &latest_gen,
+                    &event_tx,
+                    &wakeup,
+                );
             }
             WorkerCommand::ReplanOnly {
                 gen,
@@ -203,7 +215,15 @@ fn worker_loop(
                     emit(&event_tx, &wakeup, WorkerEvent::Cancelled { gen });
                     continue;
                 }
-                run_plan_and_emit(gen, &workcell, &spec, &latest_gen, &event_tx, &wakeup);
+                run_plan_and_emit(
+                    gen,
+                    &workcell,
+                    &spec,
+                    &mut gpu_cache,
+                    &latest_gen,
+                    &event_tx,
+                    &wakeup,
+                );
             }
         }
     }
@@ -213,6 +233,7 @@ fn run_plan_and_emit(
     gen: u64,
     workcell: &Arc<BuiltWorkcell>,
     spec: &WorkcellSpec,
+    gpu_cache: &mut GpuPlannerCache,
     latest_gen: &Arc<AtomicU64>,
     event_tx: &mpsc::Sender<WorkerEvent>,
     wakeup: &Option<WakeupCallback>,
@@ -227,7 +248,7 @@ fn run_plan_and_emit(
         },
     );
 
-    match run_planner_sync(workcell, spec) {
+    match run_planner_sync_cached(workcell, spec, Some(gpu_cache)) {
         Ok(traj) => {
             if gen < latest_gen.load(Ordering::Acquire) {
                 emit(event_tx, wakeup, WorkerEvent::Cancelled { gen });
