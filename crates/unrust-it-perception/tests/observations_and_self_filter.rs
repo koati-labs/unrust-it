@@ -96,7 +96,8 @@ fn build_arm_with_tool_and_rig() -> (
     let flange_lid = model
         .link_by_name("arm0_flange_link")
         .expect("flange link exists");
-    let tool_geom = LinkGeometry::from_shape(Isometry3::identity(), SharedShape::new(Ball::new(0.045)));
+    let tool_geom =
+        LinkGeometry::from_shape(Isometry3::identity(), SharedShape::new(Ball::new(0.045)));
     env.attach_payload(
         AttachedPayload::new(
             "arm0_tool",
@@ -387,7 +388,11 @@ fn lidar_temporal_deskewing_and_radar_doppler_ego_motion_compensation() {
     )
     .expect("compensate radar");
 
-    assert_relative_eq!(out_dets[0].radial_velocity_world_mps, 0.0_f32, epsilon = 1e-4);
+    assert_relative_eq!(
+        out_dets[0].radial_velocity_world_mps,
+        0.0_f32,
+        epsilon = 1e-4
+    );
     assert_relative_eq!(
         out_dets[1].radial_velocity_world_mps,
         1.25_f32,
@@ -454,13 +459,16 @@ fn hot_path_depth_lidar_radar_filtering_performs_zero_heap_allocations() {
         history.push(0.020, &q, &dq).unwrap();
     });
 
-    assert_zero_allocs("RobotSelfFilter::update + ingest_depth_u16 (160x120)", || {
-        filter.update_robot_geometry(&model, &env, &q, &dq).unwrap();
-        let pose = cell_rgbd.world_pose(filter.transform_buffer());
-        filter
-            .ingest_depth_u16(cell_rgbd, &pose, &depth, 0.1, 5.0, &mut cloud)
-            .unwrap();
-    });
+    assert_zero_allocs(
+        "RobotSelfFilter::update + ingest_depth_u16 (160x120)",
+        || {
+            filter.update_robot_geometry(&model, &env, &q, &dq).unwrap();
+            let pose = cell_rgbd.world_pose(filter.transform_buffer());
+            filter
+                .ingest_depth_u16(cell_rgbd, &pose, &depth, 0.1, 5.0, &mut cloud)
+                .unwrap();
+        },
+    );
 
     assert_zero_allocs("deskew_lidar_scan_into", || {
         deskew_lidar_scan_into(
@@ -530,13 +538,19 @@ fn hot_path_dynamic_edt_and_roi_clustering_perform_zero_heap_allocations() {
     roi.cluster_filtered_cloud_into(&cloud, &roi_cfg, &mut clusters);
     assert!(!clusters.is_empty());
 
-    assert_zero_allocs("DynamicVoxelGrid EDT (32x32x24) + integrate_filtered_cloud", || {
-        grid.integrate_filtered_cloud([0.05, 0.5, 0.5], &cloud, 0.033);
-        grid.compute_dynamic_esdf_into(&mut esdf).unwrap();
-    });
+    assert_zero_allocs(
+        "DynamicVoxelGrid EDT (32x32x24) + integrate_filtered_cloud",
+        || {
+            grid.integrate_filtered_cloud([0.05, 0.5, 0.5], &cloud, 0.033);
+            grid.compute_dynamic_esdf_into(&mut esdf).unwrap();
+        },
+    );
 
-    assert_zero_allocs("RoiClusterScratch spatial-hash clustering (256 pts)", || {
-        roi.cluster_filtered_cloud_into(&cloud, &roi_cfg, &mut clusters);
-    });
+    assert_zero_allocs(
+        "RoiClusterScratch spatial-hash clustering (256 pts)",
+        || {
+            roi.cluster_filtered_cloud_into(&cloud, &roi_cfg, &mut clusters);
+        },
+    );
     assert!(!clusters.is_empty());
 }

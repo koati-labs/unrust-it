@@ -25,8 +25,7 @@ use wide::{f32x8, CmpGt};
 /// Maximum link count supported by static `rollout.wgsl` stack arrays.
 pub const MAX_WGSL_LINKS: usize = 128;
 
-static NEXT_BATCH_GENERATION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_BATCH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[inline]
 fn next_batch_generation() -> u64 {
@@ -545,7 +544,12 @@ impl EsdfGridF32 {
     }
 
     /// Resets voxels inside the inclusive index box `[min_idx, max_idx]` to `default_distance`.
-    pub fn clear_region(&mut self, min_idx: [usize; 3], max_idx: [usize; 3], default_distance: f32) {
+    pub fn clear_region(
+        &mut self,
+        min_idx: [usize; 3],
+        max_idx: [usize; 3],
+        default_distance: f32,
+    ) {
         let [nx, ny, nz] = self.dims;
         if nx == 0 || ny == 0 || nz == 0 {
             return;
@@ -1126,20 +1130,11 @@ impl BatchRolloutBackend for CpuSimdBatchBackend {
                 fk_links_generic(model, q_slice, &mut link_t, &mut link_q);
                 for (s_idx, s) in model.spheres.iter().enumerate() {
                     let l_idx = s.link_index as usize;
-                    let wp = batch_transform_point(
-                        &link_t[l_idx],
-                        &link_q[l_idx],
-                        &s.local_center,
-                    );
+                    let wp = batch_transform_point(&link_t[l_idx], &link_q[l_idx], &s.local_center);
                     spheres_buf[s_idx] = [wp[0], wp[1], wp[2], s.radius];
                 }
-                out_costs[b] = eval_single_state_collision_cost(
-                    model,
-                    esdf,
-                    &spheres_buf,
-                    act,
-                    inv_two_act,
-                );
+                out_costs[b] =
+                    eval_single_state_collision_cost(model, esdf, &spheres_buf, act, inv_two_act);
             }
         }
     }
@@ -1369,7 +1364,12 @@ impl WgpuBatchBackend {
         self.adapter_info.backend != wgpu::Backend::Noop
     }
 
-    fn create_storage_buffer_from_bytes(&self, label: &str, bytes: &[u8], rw: bool) -> wgpu::Buffer {
+    fn create_storage_buffer_from_bytes(
+        &self,
+        label: &str,
+        bytes: &[u8],
+        rw: bool,
+    ) -> wgpu::Buffer {
         use wgpu::util::DeviceExt;
         let non_empty = if bytes.is_empty() { &[0u8; 64] } else { bytes };
         let mut usage = wgpu::BufferUsages::STORAGE;
@@ -1792,10 +1792,7 @@ pub fn smooth_hinge_cost(signed_dist: f32, activation_dist: f32, inv_two_act: f3
 }
 
 trait BatchReal:
-    Copy
-    + std::ops::Add<Output = Self>
-    + std::ops::Sub<Output = Self>
-    + std::ops::Mul<Output = Self>
+    Copy + std::ops::Add<Output = Self> + std::ops::Sub<Output = Self> + std::ops::Mul<Output = Self>
 {
     const ZERO: Self;
     const ONE: Self;
@@ -2115,7 +2112,8 @@ impl GpuRobotContext {
 
         let q_cap_bytes = (max_batch_size * dof * 4).max(16) as u64;
         let spheres_cap_bytes = (max_batch_size * num_spheres * 16).max(16) as u64;
-        let scalars_cap_bytes = ((max_batch_size * num_ees * 28).max(max_batch_size * 4)).max(16) as u64;
+        let scalars_cap_bytes =
+            ((max_batch_size * num_ees * 28).max(max_batch_size * 4)).max(16) as u64;
         let aligned_spheres_cap = (spheres_cap_bytes + 255) & !255;
         let staging_cap_bytes = aligned_spheres_cap + scalars_cap_bytes;
 
@@ -2144,55 +2142,59 @@ impl GpuRobotContext {
             mapped_at_creation: false,
         });
 
-        let group0 = backend.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("resident_group0"),
-            layout: &backend.group0_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: joints_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: spheres_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: ees_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: q_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: out_spheres_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: out_scalars_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let group0 = backend
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("resident_group0"),
+                layout: &backend.group0_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: joints_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: spheres_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: ees_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: q_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: out_spheres_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: out_scalars_buf.as_entire_binding(),
+                    },
+                ],
+            });
 
-        let group1 = backend.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("resident_group1"),
-            layout: &backend.group1_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: pairs_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: esdf_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let group1 = backend
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("resident_group1"),
+                layout: &backend.group1_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: pairs_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: esdf_buf.as_entire_binding(),
+                    },
+                ],
+            });
 
         Self {
             model,
@@ -2257,20 +2259,22 @@ impl GpuRobotContext {
                     },
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 });
-            self.group1 = backend.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("resident_group1"),
-                layout: &backend.group1_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.pairs_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.esdf_buf.as_entire_binding(),
-                    },
-                ],
-            });
+            self.group1 = backend
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("resident_group1"),
+                    layout: &backend.group1_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.pairs_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.esdf_buf.as_entire_binding(),
+                        },
+                    ],
+                });
         }
         self.esdf = Some(esdf);
     }
@@ -2310,9 +2314,7 @@ impl GpuRobotContext {
             cb_state
                 .1
                 .store(res.is_ok(), std::sync::atomic::Ordering::Release);
-            cb_state
-                .0
-                .store(true, std::sync::atomic::Ordering::Release);
+            cb_state.0.store(true, std::sync::atomic::Ordering::Release);
             cb_state.2.unpark();
         });
         while !state.0.load(std::sync::atomic::Ordering::Acquire) {
@@ -2657,8 +2659,12 @@ impl BatchRolloutBackend for ResidentGpuBatchBackend {
         let ctx = self.context.lock().expect("resident GPU context mutex");
         if !Self::is_compatible(&ctx, model) || model.dof == 0 {
             drop(ctx);
-            self.backend
-                .forward_kinematics_batch_f32(model, q_batch, out_world_spheres, out_ee_poses);
+            self.backend.forward_kinematics_batch_f32(
+                model,
+                q_batch,
+                out_world_spheres,
+                out_ee_poses,
+            );
             return;
         }
         let chunk_b = ctx.max_batch_size().max(1);
@@ -2670,12 +2676,14 @@ impl BatchRolloutBackend for ResidentGpuBatchBackend {
             let sph_slice = if model.spheres.is_empty() {
                 &mut [][..]
             } else {
-                &mut out_world_spheres[b_start * model.spheres.len()..b_start * model.spheres.len() + count * model.spheres.len()]
+                &mut out_world_spheres[b_start * model.spheres.len()
+                    ..b_start * model.spheres.len() + count * model.spheres.len()]
             };
             let ee_slice = if model.end_effectors.is_empty() {
                 &mut [][..]
             } else {
-                &mut out_ee_poses[b_start * model.end_effectors.len()..b_start * model.end_effectors.len() + count * model.end_effectors.len()]
+                &mut out_ee_poses[b_start * model.end_effectors.len()
+                    ..b_start * model.end_effectors.len() + count * model.end_effectors.len()]
             };
             ctx.forward_kinematics_resident(&self.backend, q_slice, sph_slice, ee_slice);
         }
@@ -2856,7 +2864,9 @@ impl BatchIkSolver {
                         let off = model.q_local_offset(d);
                         let min_l = limits[d].position.min;
                         let max_l = limits[d].position.max;
-                        let (lo, hi) = if matches!(joint.joint_type, JointType::Floating) && off >= 3 {
+                        let (lo, hi) = if matches!(joint.joint_type, JointType::Floating)
+                            && off >= 3
+                        {
                             (-1.0, 1.0)
                         } else if matches!(joint.joint_type, JointType::Continuous { .. })
                             || (matches!(joint.joint_type, JointType::Planar { .. }) && off == 2)
@@ -3271,11 +3281,8 @@ impl BatchMppiOptimizer {
                     let row_t = q_offset + t * dof;
                     let row_next = row_t + dof;
                     for d in 0..dof {
-                        let dq = model.dof_signed_diff(
-                            d,
-                            rollout_q[row_t + d],
-                            rollout_q[row_next + d],
-                        );
+                        let dq =
+                            model.dof_signed_diff(d, rollout_q[row_t + d], rollout_q[row_next + d]);
                         vel_sum += dq * dq;
                     }
                 }
@@ -3286,16 +3293,10 @@ impl BatchMppiOptimizer {
                     let row_t = q_offset + t * dof;
                     let row_next = q_offset + (t + 1) * dof;
                     for d in 0..dof {
-                        let d_next = model.dof_signed_diff(
-                            d,
-                            rollout_q[row_t + d],
-                            rollout_q[row_next + d],
-                        );
-                        let d_prev = model.dof_signed_diff(
-                            d,
-                            rollout_q[row_prev + d],
-                            rollout_q[row_t + d],
-                        );
+                        let d_next =
+                            model.dof_signed_diff(d, rollout_q[row_t + d], rollout_q[row_next + d]);
+                        let d_prev =
+                            model.dof_signed_diff(d, rollout_q[row_prev + d], rollout_q[row_t + d]);
                         let ddq = d_next - d_prev;
                         acc_sum += ddq * ddq;
                     }
@@ -3530,4 +3531,3 @@ mod tests {
         assert!(cost_bigger[0] > cost_hit[0]);
     }
 }
-

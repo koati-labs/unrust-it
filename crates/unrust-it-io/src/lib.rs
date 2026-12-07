@@ -11,7 +11,7 @@ pub mod trajectory_io;
 pub mod world;
 
 pub use error::IoError;
-pub use pose::{FileFormat, PoseSpec, ShapeSpec};
+pub use pose::{FileFormat, PoseSpec, PosedShapeSpec, ShapeSpec};
 pub use trajectory_io::{
     resolve_trajectory_set, resolve_trajectory_set_with_model, ReferenceFrame,
     ResolvedRobotTrajectories, ResolvedTrajectory, ResolvedTrajectorySet, ResolvedWaypoint,
@@ -19,8 +19,9 @@ pub use trajectory_io::{
     TrajectorySetSpec, TrajectorySpec, TRAJECTORY_SCHEMA_VERSION,
 };
 pub use world::{
-    AcmOverrideSpec, AcmRuleValueSpec, CollisionRulesSpec, CompiledRobot, CompiledWorld,
-    CompiledWorldObstacle, EntityRefSpec, EsdfConfigSpec, ObstacleRoleSpec, ObstacleSpec,
-    PairOverrideSpec, PlannerConfigSpec, RobotSourceSpec, RobotSpec, Stage1StrategySpec,
-    ToolPayloadSpec, WorldSpec, WORLD_SCHEMA_VERSION,
+    AcmOverrideSpec, AcmRuleValueSpec, ArmPrioritySpec, CollisionRulesSpec, CompiledRobot,
+    CompiledWorld, CompiledWorldObstacle, EntityRefSpec, EsdfConfigSpec, MppiConfigSpec,
+    ObstacleMotionSpec, ObstacleRoleSpec, ObstacleSpec, PairOverrideSpec, PlannerAlgorithmSpec,
+    PlannerConfigSpec, RobotSourceSpec, RobotSpec, RobotTargetSpec, ServoConfigSpec,
+    Stage1StrategySpec, ToolPayloadSpec, TwoStageStrategySpec, WorldSpec, WORLD_SCHEMA_VERSION,
 };

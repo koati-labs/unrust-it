@@ -10,7 +10,8 @@ use unrust_it_io::{
 use unrust_it_urdf::presets::{ARM_4DOF_URDF, ARM_6DOF_SRDF, ARM_6DOF_URDF};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("unrust_it_io_test_{}_{}", std::process::id(), tag));
+    let dir =
+        std::env::temp_dir().join(format!("unrust_it_io_test_{}_{}", std::process::id(), tag));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp test dir");
     dir
@@ -110,16 +111,13 @@ fn sample_dual_world() -> WorldSpec {
         link_b: "b_base_link".into(),
         rule: AcmRuleValueSpec::Disabled,
     });
-    world
-        .collision_rules
-        .pair_overrides
-        .push(PairOverrideSpec {
-            enabled: true,
-            margin: Some(0.003),
-            activation_distance: Some(0.05),
-            a: EntityRefSpec::Payload("a_torch".into()),
-            b: EntityRefSpec::Obstacle("workpiece".into()),
-        });
+    world.collision_rules.pair_overrides.push(PairOverrideSpec {
+        enabled: true,
+        margin: Some(0.003),
+        activation_distance: Some(0.05),
+        a: EntityRefSpec::Payload("a_torch".into()),
+        b: EntityRefSpec::Obstacle("workpiece".into()),
+    });
 
     world
 }
@@ -132,9 +130,7 @@ fn world_spec_toml_and_json_roundtrip_and_compile() {
     let from_toml = WorldSpec::from_toml_str(&toml_text).expect("parse world TOML");
     assert_eq!(from_toml, world);
 
-    let json_text = world
-        .to_json_string_pretty()
-        .expect("serialize world JSON");
+    let json_text = world.to_json_string_pretty().expect("serialize world JSON");
     let from_json = WorldSpec::from_json_str(&json_text).expect("parse world JSON");
     assert_eq!(from_json, world);
 
@@ -490,7 +486,11 @@ fn multi_robot_prefixed_frames_do_not_hijack_unprefixed_robot_and_groups_upsert(
     let r2_idx = compiled.robot_by_uid["arm_prefixed"];
     let r2_tcp_fid = compiled.robots[r2_idx].tcp_frame_id;
     assert_eq!(
-        model.frame_graph().node(r2_tcp_fid).unwrap().associated_link,
+        model
+            .frame_graph()
+            .node(r2_tcp_fid)
+            .unwrap()
+            .associated_link,
         Some(r2_wrist),
         "Robot 1 TCP must attach to r2_wrist_link, not Robot 0's unprefixed wrist_link"
     );

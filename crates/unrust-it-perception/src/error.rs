@@ -16,15 +16,19 @@ pub enum PerceptionError {
         #[source]
         source: std::io::Error,
     },
+    #[cfg(feature = "io")]
     /// TOML parse failure.
     #[error("TOML parse error: {0}")]
     TomlDeserialize(#[from] toml::de::Error),
+    #[cfg(feature = "io")]
     /// TOML serialization failure.
     #[error("TOML serialization error: {0}")]
     TomlSerialize(#[from] toml::ser::Error),
+    #[cfg(feature = "io")]
     /// JSON parse or serialization failure.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[cfg(feature = "io")]
     /// XML parse failure (OpenCV / ROS XML).
     #[error("XML parse error: {0}")]
     Xml(#[from] roxmltree::Error),
@@ -42,8 +46,11 @@ pub enum PerceptionError {
         /// Version found in input file.
         found: u32,
     },
+    #[cfg(feature = "io")]
     /// Unsupported file extension.
-    #[error("unsupported calibration format extension `{0}` (expected `.toml`, `.json`, or `.xml`)")]
+    #[error(
+        "unsupported calibration format extension `{0}` (expected `.toml`, `.json`, or `.xml`)"
+    )]
     UnsupportedFormat(String),
     /// Duplicate sensor ID inside a bundle.
     #[error("duplicate sensor id `{0}` in calibration bundle")]
@@ -67,6 +74,7 @@ pub enum PerceptionError {
     /// Semantic validation error on intrinsics, extrinsics, or LUT parameters.
     #[error("invalid calibration: {0}")]
     InvalidCalibration(String),
+    #[cfg(feature = "io")]
     /// Malformed or incomplete OpenCV `FileStorage` XML document.
     #[error("OpenCV XML calibration error: {0}")]
     OpenCvXml(String),
@@ -75,6 +83,7 @@ pub enum PerceptionError {
     InvalidParameter(&'static str),
 }
 
+#[cfg(feature = "io")]
 impl PerceptionError {
     pub(crate) fn io_with_path(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Self::Io {

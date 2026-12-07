@@ -51,10 +51,11 @@ use unrust_it::{
 
 pub mod mesh;
 
+#[cfg(feature = "gltf")]
+pub use mesh::load_gltf_bytes;
 pub use mesh::{
-    decompose_mesh, load_and_decompose_mesh_file, load_gltf_bytes, load_mesh_file, load_obj_bytes,
-    load_stl_bytes, DecomposedMesh, DecompositionMode, MeshDecompositionConfig, MeshError,
-    TriangleMesh,
+    decompose_mesh, load_and_decompose_mesh_file, load_mesh_file, load_obj_bytes, load_stl_bytes,
+    DecomposedMesh, DecompositionMode, MeshDecompositionConfig, MeshError, TriangleMesh,
 };
 
 /// Errors that can occur when parsing URDF or SRDF XML descriptions.
@@ -72,9 +73,15 @@ pub enum UrdfError {
         attr: &'static str,
     },
     #[error("invalid float `{value}` in `{context}`")]
-    InvalidFloat { value: String, context: &'static str },
+    InvalidFloat {
+        value: String,
+        context: &'static str,
+    },
     #[error("expected 3 space-separated floats in `{context}`, got `{value}`")]
-    InvalidVector3 { value: String, context: &'static str },
+    InvalidVector3 {
+        value: String,
+        context: &'static str,
+    },
     #[error("unsupported URDF joint type `{0}`")]
     UnsupportedJointType(String),
     #[error("URDF kinematic graph has no root link or contains a cycle")]
@@ -584,12 +591,13 @@ pub fn apply_srdf_str(
 
         // 2a. <chain base_link="..." tip_link="..."/>
         for chain_node in node.children().filter(|n| n.has_tag_name("chain")) {
-            let base_raw = chain_node
-                .attribute("base_link")
-                .ok_or(UrdfError::MissingAttribute {
-                    element: "chain",
-                    attr: "base_link",
-                })?;
+            let base_raw =
+                chain_node
+                    .attribute("base_link")
+                    .ok_or(UrdfError::MissingAttribute {
+                        element: "chain",
+                        attr: "base_link",
+                    })?;
             let tip_raw = chain_node
                 .attribute("tip_link")
                 .ok_or(UrdfError::MissingAttribute {
@@ -1376,9 +1384,7 @@ fn parse_collision_element(
                 element: "mesh",
                 attr: "filename",
             })?;
-        let cleaned = raw_filename
-            .strip_prefix("file://")
-            .unwrap_or(raw_filename);
+        let cleaned = raw_filename.strip_prefix("file://").unwrap_or(raw_filename);
         let mesh_path = {
             let p = std::path::Path::new(cleaned);
             if p.is_absolute() {
@@ -1519,10 +1525,12 @@ fn parse_origin(node: roxmltree::Node<'_, '_>) -> Result<Isometry3<f64>, UrdfErr
 }
 
 fn parse_f64(s: &str, context: &'static str) -> Result<f64, UrdfError> {
-    s.trim().parse::<f64>().map_err(|_| UrdfError::InvalidFloat {
-        value: s.to_string(),
-        context,
-    })
+    s.trim()
+        .parse::<f64>()
+        .map_err(|_| UrdfError::InvalidFloat {
+            value: s.to_string(),
+            context,
+        })
 }
 
 fn parse_vec3(s: &str, context: &'static str) -> Result<Vector3<f64>, UrdfError> {
@@ -1546,9 +1554,7 @@ fn parse_vec3(s: &str, context: &'static str) -> Result<Vector3<f64>, UrdfError>
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
-    use unrust_it::{
-        BatchRolloutBackend, CpuSimdBatchBackend, FlatRobotModelF32, GeometryTier,
-    };
+    use unrust_it::{BatchRolloutBackend, CpuSimdBatchBackend, FlatRobotModelF32, GeometryTier};
 
     const SAMPLE_ARM_URDF: &str = r#"
     <robot name="panda_3dof">
@@ -1713,10 +1719,7 @@ mod tests {
 
     #[test]
     fn loads_urdf_and_srdf_from_files_and_builtin_presets() {
-        let dir = std::env::temp_dir().join(format!(
-            "unrust_it_urdf_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("unrust_it_urdf_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let urdf_path = dir.join("arm6.urdf");
         let srdf_path = dir.join("arm6.srdf");

@@ -2,7 +2,7 @@
 //! an authoritative [`unrust_it::WorldScene`].
 
 use crate::error::IoError;
-use crate::pose::{FileFormat, PoseSpec, ShapeSpec};
+use crate::pose::{FileFormat, PoseSpec, PosedShapeSpec, ShapeSpec};
 use nalgebra::Isometry3;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -286,14 +286,19 @@ impl WorldSpec {
                     id: robot.uid.clone(),
                 });
             }
-            robot.base_pose.validate(&format!("robot `{}`", robot.uid))?;
+            robot
+                .base_pose
+                .validate(&format!("robot `{}`", robot.uid))?;
             if let Some(ref offset) = robot.tcp_offset {
                 offset.validate(&format!("robot `{}` tcp_offset", robot.uid))?;
             }
             if let Some(ref tool) = robot.tool_payload {
-                tool.local_pose
-                    .validate(&format!("robot `{}` tool `{}`", robot.uid, tool.name))?;
-                tool.shape.validate()?;
+                let ctx = format!("robot `{}` tool `{}`", robot.uid, tool.name);
+                tool.local_pose.validate(&ctx)?;
+                for posed in tool.posed_shapes() {
+                    posed.pose.validate(&ctx)?;
+                    posed.shape.validate()?;
+                }
             }
         }
 
@@ -446,19 +451,37 @@ impl WorldSpec {
                     })?
                 };
 
-                let (shape_pose, shape) = tool.shape.to_parry_shape_and_pose()?;
-                let local_pose = tool.local_pose.to_isometry() * shape_pose;
+                let local_pose = tool.local_pose.to_isometry();
+                let mut shapes = Vec::with_capacity(1 + tool.extra_shapes.len());
+                for posed in tool.posed_shapes() {
+                    posed.shape.validate()?;
+                    shapes.push(
+                        posed
+                            .shape
+                            .to_primitive()
+                            .posed_shape(&posed.pose.to_isometry()),
+                    );
+                }
 
                 let mut touch_links = Vec::with_capacity(tool.touch_links.len() + 2);
                 if tool.touch_links.is_empty() {
-                    touch_links.push(parent_link);
-                    if let Some(prev) = handle
-                        .links
-                        .len()
-                        .checked_sub(2)
-                        .and_then(|i| handle.links.get(i))
-                    {
-                        touch_links.push(*prev);
+                    if let Some(depth) = tool.touch_link_depth {
+                        let mut cur = Some(parent_link);
+                        for _ in 0..depth.max(1) {
+                            let Some(lid) = cur else { break };
+                            touch_links.push(lid);
+                            cur = model.link(lid).parent_link;
+                        }
+                    } else {
+                        touch_links.push(parent_link);
+                        if let Some(prev) = handle
+                            .links
+                            .len()
+                            .checked_sub(2)
+                            .and_then(|i| handle.links.get(i))
+                        {
+                            touch_links.push(*prev);
+                        }
                     }
                 } else {
                     for tlink in &tool.touch_links {
@@ -475,7 +498,7 @@ impl WorldSpec {
                     id: tool.name.clone(),
                     parent_link,
                     local_pose,
-                    geometry: LinkGeometry::from_shape(Isometry3::identity(), shape),
+                    geometry: LinkGeometry::from_convex_shapes(shapes),
                     mass: tool.mass,
                     touch_links,
                     safety_margin: tool.safety_margin,
@@ -771,6 +794,46 @@ pub struct RobotSpec {
     /// Optional collision payload rigidly mounted on the end effector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_payload: Option<ToolPayloadSpec>,
+    /// Optional continuous CBF priority weight (larger = higher priority). When present it
+    /// overrides the coarse integer `priority` tier for weighted QP arbitration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_weight: Option<f64>,
+    /// Optional fallback TCP offset along the flange `+Z` axis (m) used when no tool defines one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tcp_z: Option<f64>,
+    /// Optional planning goal / reference target for this robot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<RobotTargetSpec>,
+}
+
+/// Declarative goal / reference target assigned to a robot in a [`WorldSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RobotTargetSpec {
+    /// Joint-space goal (radians / meters, length = robot `nq`).
+    JointGoal {
+        /// Goal configuration.
+        q: Vec<f64>,
+    },
+    /// Two-stage approach: reach `standoff_local` in the goal frame, then converge on `final_pose`.
+    ApproachPose {
+        /// Final TCP pose in world coordinates.
+        final_pose: PoseSpec,
+        /// Pre-approach offset expressed in the goal frame (m).
+        standoff_local: [f64; 3],
+    },
+    /// Direct Cartesian TCP pose goal in world coordinates.
+    DirectPose {
+        /// Goal TCP pose.
+        pose: PoseSpec,
+    },
+    /// Constant Cartesian twist reference (servoing).
+    Twist {
+        /// Linear velocity `[vx, vy, vz]` (m/s).
+        linear: [f64; 3],
+        /// Angular velocity `[wx, wy, wz]` (rad/s).
+        angular: [f64; 3],
+    },
 }
 
 /// URDF / SRDF source specification for a robot in [`WorldSpec`].
@@ -857,11 +920,53 @@ pub struct ToolPayloadSpec {
     /// Links allowed to touch this payload (defaults to parent link and its predecessor).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub touch_links: Vec<String>,
-    /// Pose of the payload relative to `parent_link`.
+    /// Pose of the payload (mount) frame relative to `parent_link`.
     #[serde(default)]
     pub local_pose: PoseSpec,
-    /// Collision primitive geometry.
+    /// Primary collision primitive geometry.
     pub shape: ShapeSpec,
+    /// Pose of the primary `shape` relative to the payload frame (identity when omitted).
+    #[serde(default, skip_serializing_if = "PoseSpec::is_identity")]
+    pub shape_pose: PoseSpec,
+    /// Additional posed primitives forming a compound payload (e.g. parallel-gripper fingers),
+    /// expressed relative to the payload frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_shapes: Vec<PosedShapeSpec>,
+    /// When `touch_links` is empty, allow contact with this many links walking up from
+    /// `parent_link` (defaults to parent link + its predecessor in the robot chain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_link_depth: Option<usize>,
+    /// Optional tool preset tag (e.g. `"parallel_gripper"`) preserved for authoring tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+}
+
+impl ToolPayloadSpec {
+    /// Iterates every posed primitive of this payload (primary first) relative to the payload frame.
+    pub fn posed_shapes(&self) -> impl Iterator<Item = PosedShapeSpec> + '_ {
+        std::iter::once(PosedShapeSpec {
+            pose: self.shape_pose,
+            shape: self.shape,
+        })
+        .chain(self.extra_shapes.iter().copied())
+    }
+}
+
+/// Time-parameterized obstacle motion stored alongside an [`ObstacleSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObstacleMotionSpec {
+    /// Per-axis sinusoidal sweep `center + amp * cos/sin(2π f s + φ)` over normalized phase `s`.
+    SinusoidalSweep {
+        /// Sweep center `[x, y, z]` (m).
+        center: [f64; 3],
+        /// Per-axis amplitude (m).
+        amp_xyz: [f64; 3],
+        /// Per-axis frequency (cycles per normalized trajectory phase).
+        freq_hz: [f64; 3],
+        /// Per-axis phase offset (rad).
+        phase_rad: [f64; 3],
+    },
 }
 
 /// Semantic category of an environment obstacle in a workcell.
@@ -919,6 +1024,9 @@ pub struct ObstacleSpec {
     pub pose: PoseSpec,
     /// Collision primitive geometry.
     pub shape: ShapeSpec,
+    /// Optional animated motion (compiled at the static `pose`; consumed by simulators/Studio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<ObstacleMotionSpec>,
 }
 
 /// Volumetric 3D ESDF configuration in [`WorldSpec`].
@@ -1147,6 +1255,262 @@ pub struct PlannerConfigSpec {
     /// Prefer GPU backend when available.
     #[serde(default)]
     pub use_gpu: bool,
+    /// Optional fully-specified planner algorithm and hyperparameters (lossless Studio round-trip).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<PlannerAlgorithmSpec>,
+}
+
+/// Serializable mirror of [`unrust_it::MppiConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MppiConfigSpec {
+    /// Number of sampled rollouts.
+    pub num_rollouts: usize,
+    /// Rollout horizon steps.
+    pub horizon: usize,
+    /// Optimization iterations.
+    pub num_iterations: usize,
+    /// Gaussian perturbation standard deviation.
+    pub noise_std: f64,
+    /// Softmax temperature.
+    pub temperature: f64,
+    /// Update step size.
+    pub step_size: f64,
+    /// ESDF activation distance (m).
+    pub activation_distance: f32,
+    /// Collision cost weight.
+    pub collision_weight: f64,
+    /// Velocity smoothness weight.
+    pub velocity_weight: f64,
+    /// Acceleration smoothness weight.
+    pub acceleration_weight: f64,
+}
+
+impl From<&unrust_it::MppiConfig> for MppiConfigSpec {
+    fn from(c: &unrust_it::MppiConfig) -> Self {
+        Self {
+            num_rollouts: c.num_rollouts,
+            horizon: c.horizon,
+            num_iterations: c.num_iterations,
+            noise_std: c.noise_std,
+            temperature: c.temperature,
+            step_size: c.step_size,
+            activation_distance: c.activation_distance,
+            collision_weight: c.collision_weight,
+            velocity_weight: c.velocity_weight,
+            acceleration_weight: c.acceleration_weight,
+        }
+    }
+}
+
+impl From<&MppiConfigSpec> for unrust_it::MppiConfig {
+    fn from(c: &MppiConfigSpec) -> Self {
+        Self {
+            num_rollouts: c.num_rollouts,
+            horizon: c.horizon,
+            num_iterations: c.num_iterations,
+            noise_std: c.noise_std,
+            temperature: c.temperature,
+            step_size: c.step_size,
+            activation_distance: c.activation_distance,
+            collision_weight: c.collision_weight,
+            velocity_weight: c.velocity_weight,
+            acceleration_weight: c.acceleration_weight,
+        }
+    }
+}
+
+/// Per-robot CBF priority entry inside [`ServoConfigSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ArmPrioritySpec {
+    /// Robot index (`RobotId`) in compilation order.
+    pub robot_index: u16,
+    /// Priority weight (larger = higher priority).
+    pub priority: f64,
+}
+
+/// Serializable mirror of [`unrust_it::ReactiveServoConfig`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServoConfigSpec {
+    /// Control period (s).
+    pub dt: f64,
+    /// Safety margin (m).
+    pub safety_margin: f64,
+    /// CBF activation distance (m).
+    pub cbf_activation_distance: f64,
+    /// CBF decay gain.
+    pub cbf_gamma: f64,
+    /// DLS damping.
+    pub damping: f64,
+    /// Null-space posture gain.
+    pub posture_gain: f64,
+    /// Per-robot priority weights.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arm_priorities: Vec<ArmPrioritySpec>,
+    /// Tangential curl gain.
+    pub tangential_curl_gain: f64,
+    /// Maximum Dykstra QP iterations.
+    pub qp_max_iterations: usize,
+    /// QP slack regularization.
+    pub qp_slack_reg: f64,
+    /// CBF margin padding (m).
+    pub cbf_margin_padding: f64,
+    /// Optional velocity-space active DOF mask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_dof_mask: Option<Vec<bool>>,
+}
+
+impl From<&unrust_it::ReactiveServoConfig> for ServoConfigSpec {
+    fn from(c: &unrust_it::ReactiveServoConfig) -> Self {
+        Self {
+            dt: c.dt,
+            safety_margin: c.safety_margin,
+            cbf_activation_distance: c.cbf_activation_distance,
+            cbf_gamma: c.cbf_gamma,
+            damping: c.damping,
+            posture_gain: c.posture_gain,
+            arm_priorities: c
+                .arm_priorities
+                .iter()
+                .map(|(rid, &priority)| ArmPrioritySpec {
+                    robot_index: rid.0,
+                    priority,
+                })
+                .collect(),
+            tangential_curl_gain: c.tangential_curl_gain,
+            qp_max_iterations: c.qp_max_iterations,
+            qp_slack_reg: c.qp_slack_reg,
+            cbf_margin_padding: c.cbf_margin_padding,
+            active_dof_mask: c.active_dof_mask.clone(),
+        }
+    }
+}
+
+impl From<&ServoConfigSpec> for unrust_it::ReactiveServoConfig {
+    fn from(c: &ServoConfigSpec) -> Self {
+        Self {
+            dt: c.dt,
+            safety_margin: c.safety_margin,
+            cbf_activation_distance: c.cbf_activation_distance,
+            cbf_gamma: c.cbf_gamma,
+            damping: c.damping,
+            posture_gain: c.posture_gain,
+            arm_priorities: c
+                .arm_priorities
+                .iter()
+                .map(|p| (RobotId(p.robot_index), p.priority))
+                .collect(),
+            tangential_curl_gain: c.tangential_curl_gain,
+            qp_max_iterations: c.qp_max_iterations,
+            qp_slack_reg: c.qp_slack_reg,
+            cbf_margin_padding: c.cbf_margin_padding,
+            active_dof_mask: c.active_dof_mask.clone(),
+        }
+    }
+}
+
+/// Coarse Stage-1 strategy for [`PlannerAlgorithmSpec::TwoStageProximity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwoStageStrategySpec {
+    /// MPPI with RRT-Connect fallback.
+    MppiWithRrtFallback,
+    /// MPPI only.
+    MppiOnly,
+    /// RRT-Connect only.
+    RrtOnly,
+}
+
+/// Fully-specified planner / controller algorithm selection with hyperparameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlannerAlgorithmSpec {
+    /// Stage-1 global planning followed by Stage-2 QP-CBF convergence.
+    TwoStageProximity {
+        /// Stage-1 strategy.
+        strategy: TwoStageStrategySpec,
+        /// MPPI hyperparameters.
+        mppi: MppiConfigSpec,
+        /// RRT step size (rad).
+        rrt_step_size: f64,
+        /// RRT maximum workspace step (m).
+        rrt_max_workspace_step: f64,
+        /// RRT maximum iterations.
+        rrt_max_iterations: usize,
+        /// IK seeds.
+        ik_num_seeds: usize,
+        /// IK iterations.
+        ik_max_iterations: usize,
+        /// IK tolerance.
+        ik_tolerance: f64,
+        /// Stage-2 servo configuration.
+        servo: ServoConfigSpec,
+        /// Approach pose gain.
+        approach_pose_gain: f64,
+        /// Maximum refinement steps.
+        max_refinement_steps: usize,
+        /// Final position tolerance (m).
+        final_pos_tol: f64,
+        /// Final rotation tolerance (rad).
+        final_rot_tol: f64,
+        /// Waypoint recording stride.
+        waypoint_stride: usize,
+    },
+    /// Priority-weighted multi-arm crossing with QP-CBF servoing.
+    ThreeArmCrossing {
+        /// Per-arm start TCP poses.
+        start_poses: Vec<PoseSpec>,
+        /// IK seeds.
+        ik_num_seeds: usize,
+        /// Servo configuration.
+        servo: ServoConfigSpec,
+        /// Simulation steps.
+        num_steps: usize,
+        /// Frame recording stride.
+        record_stride: usize,
+    },
+    /// RRT-Connect + TOPP-RA.
+    RrtConnectToppra {
+        /// RRT step size (rad).
+        step_size: f64,
+        /// RRT maximum workspace step (m).
+        max_workspace_step: f64,
+        /// RRT maximum iterations.
+        max_iterations: usize,
+        /// RNG seed.
+        seed: u64,
+        /// TOPP-RA grid points.
+        toppra_grid_points: usize,
+        /// Playback frames.
+        num_playback_frames: usize,
+    },
+    /// Batched MPPI over the ESDF + TOPP-RA.
+    BatchMppiEsdf {
+        /// MPPI hyperparameters.
+        mppi: MppiConfigSpec,
+        /// Visual rollout ribbons.
+        num_visual_ribbons: usize,
+        /// TOPP-RA grid points.
+        toppra_grid_points: usize,
+        /// Playback frames.
+        num_playback_frames: usize,
+    },
+    /// Closed-chain bimanual grasp with CBF servoing.
+    ClosedChainCbfServo {
+        /// First arm UID.
+        arm_a_uid: String,
+        /// Second arm UID.
+        arm_b_uid: String,
+        /// Active grasp twist dimensions.
+        active_grasp_dims: [bool; 6],
+        /// Servo configuration.
+        servo: ServoConfigSpec,
+        /// Simulation steps.
+        num_steps: usize,
+        /// Linear twist amplitude (m/s).
+        linear_twist_amp: [f64; 3],
+    },
+    /// Interactive sandbox (no automatic planning).
+    InteractiveSandbox,
 }
 
 impl Default for PlannerConfigSpec {
@@ -1168,6 +1532,7 @@ impl Default for PlannerConfigSpec {
             rrt_max_iters: default_rrt_max_iters(),
             toppra_dt: default_toppra_dt(),
             use_gpu: false,
+            algorithm: None,
         }
     }
 }

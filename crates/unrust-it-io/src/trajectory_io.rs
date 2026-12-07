@@ -633,11 +633,7 @@ pub fn resolve_trajectory_set_with_model(
                 robot_tcp.0,
                 &robot_tcp.1,
             )?;
-            let traj_ref = traj
-                .reference_frame
-                .as_ref()
-                .unwrap_or(&robot_ref)
-                .clone();
+            let traj_ref = traj.reference_frame.as_ref().unwrap_or(&robot_ref).clone();
 
             let mut waypoints = Vec::new();
             for frame in &traj.frames {
@@ -760,10 +756,7 @@ fn expand_node_and_subframes(
         return Ok(());
     }
 
-    let mut pre: Vec<&SubframeSpec> = subframes
-        .iter()
-        .filter(|s| s.time_offset_s < 0.0)
-        .collect();
+    let mut pre: Vec<&SubframeSpec> = subframes.iter().filter(|s| s.time_offset_s < 0.0).collect();
     let mut post: Vec<&SubframeSpec> = subframes
         .iter()
         .filter(|s| s.time_offset_s >= 0.0)
@@ -857,7 +850,9 @@ fn expand_subframe(
         depth: parent_depth + 1,
         parent_node_id: Some(parent_node.to_string()),
         time_s: parent_time.map(|t| t + sf.time_offset_s),
-        execute_ik: sf.execute_ik.unwrap_or_else(|| sf.role.default_execute_ik()),
+        execute_ik: sf
+            .execute_ik
+            .unwrap_or_else(|| sf.role.default_execute_ik()),
         tcp_frame_id: tcp.0,
         tcp_frame_name: tcp.1,
         world_pose,

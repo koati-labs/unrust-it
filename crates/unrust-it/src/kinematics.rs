@@ -1,6 +1,7 @@
 //! Forward kinematics, analytical geometric Jacobians, distance Jacobian projections,
 //! and multi-target damped least-squares inverse kinematics.
 
+use crate::linalg::{dls_weighted_solve_into, DlsScratch};
 use crate::robot::{
     Configuration, FrameAttachment, FrameId, JointType, LinkId, MultiRobotModel, PlanarDrive,
     Robot, RobotError, TaskPose, TaskSpacePoint,
@@ -18,7 +19,9 @@ pub enum KinematicsError {
     #[error("invalid frame or link id")]
     InvalidFrameOrLink,
     /// Jacobian output matrix dimensions do not match `(6, dof)`.
-    #[error("jacobian matrix has shape ({actual_rows}, {actual_cols}), expected (6, {expected_cols})")]
+    #[error(
+        "jacobian matrix has shape ({actual_rows}, {actual_cols}), expected (6, {expected_cols})"
+    )]
     InvalidJacobianShape {
         /// Provided row count.
         actual_rows: usize,
@@ -404,6 +407,8 @@ impl MultiRobotModel {
 
         let mut err = DVector::<f64>::zeros(m);
         let mut j_stacked = DMatrix::<f64>::zeros(m, nv);
+        let mut dv = DVector::<f64>::zeros(nv);
+        let mut dls = DlsScratch::with_capacity(m);
 
         for _ in 0..max_iterations {
             self.forward_kinematics(q.as_slice(), buf)?;
@@ -414,7 +419,8 @@ impl MultiRobotModel {
                 }
                 let current_pose = buf.frame_pose(target.frame);
                 let pos_err = target.pose.translation.vector - current_pose.translation.vector;
-                let rot_err = (target.pose.rotation * current_pose.rotation.inverse()).scaled_axis();
+                let rot_err =
+                    (target.pose.rotation * current_pose.rotation.inverse()).scaled_axis();
 
                 let row_offset = 6 * i;
                 err[row_offset] = pos_err.x;
@@ -440,16 +446,16 @@ impl MultiRobotModel {
             }
 
             // Solve (J * J^T + lambda^2 * I) * y = err, dv = J^T * y
-            let mut gram = &j_stacked * j_stacked.transpose();
-            let lambda_sq = damping * damping;
-            for r in 0..m {
-                gram[(r, r)] += lambda_sq;
-            }
-            let Some(chol) = gram.cholesky() else {
+            if !dls_weighted_solve_into(
+                &j_stacked,
+                err.as_slice(),
+                damping * damping,
+                None,
+                &mut dls,
+                dv.as_mut_slice(),
+            ) {
                 return Err(KinematicsError::TargetUnreachable);
-            };
-            let y = chol.solve(&err);
-            let mut dv = j_stacked.transpose() * y;
+            }
 
             // Step size trust-region limiting to prevent wild jumps near singularities
             let max_step = 0.35;

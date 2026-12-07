@@ -87,6 +87,7 @@ pub mod batch;
 pub mod collision;
 pub mod control;
 pub mod kinematics;
+pub mod linalg;
 pub mod manifold;
 pub mod pipeline;
 pub mod planner;
@@ -106,15 +107,11 @@ pub use collision::{
     decompose_shape_to_spheres, parry_to_isometry, AllowedCollisionMatrix, BoundingSphere,
     CollidingPair, CollisionChecker, CollisionEnvironment, CollisionError, CollisionRule,
     CollisionWorkspace, GeometryTier, LinkCapsule, LinkGeometry, Obstacle, PayloadPairRule,
-    SignedDistanceWitness, WorldSphereSoA,
+    PrimitiveShape, SignedDistanceWitness, WorldSphereSoA,
 };
 pub use control::{ControlError, ReactiveServoConfig, ReactiveServoController, ServoTarget};
 pub use kinematics::{ForwardKinematics, InverseKinematics, KinematicsError, TransformBuffer};
 pub use manifold::{ClosedChainGraspConstraint, ConstraintManifold};
-pub use planner::{
-    ApproachTarget, CoarsePlannerMode, PathPlanner, PlannerError, RrtPlanner, Target,
-    TwoStageApproachPlanner, TwoStagePlanConfig, TwoStagePlanResult,
-};
 pub use pipeline::{
     ActiveTrajectory, CallbackPerception, CbfSafetyFilter, CommandSink, GlobalPlannerStage,
     HorizonStatus, LookaheadTrajectoryMonitor, NullCommandSink, NullPerception, PerceptionIngest,
@@ -124,16 +121,18 @@ pub use pipeline::{
     TimeParameterizerStage, ToppraParameterizerStage, TrajectoryMonitor, TripleBuffer,
     TripleBufferConsumer, TripleBufferProducer, TwoStageGlobalPlannerStage,
 };
-pub use scene::{EsdfConfig, ObstacleHandle, ObstacleOptions, SceneError, WorldScene};
+pub use planner::{
+    ApproachTarget, CoarsePlannerMode, PathPlanner, PlannerError, RrtPlanner, Target,
+    TwoStageApproachPlanner, TwoStagePlanConfig, TwoStagePlanResult,
+};
 pub use robot::{
     AttachedPayload, Configuration, FrameAttachment, FrameGraph, FrameId, FrameNode, JointId,
     JointLimit, JointSpec, JointState, JointType, KinodynamicLimits, LinkId, LinkSpec,
-    MultiRobotModel, ObstacleId, PayloadId, PlanarDrive, PlanningGroup, Robot, RobotError,
-    RobotId, TaskPose, TaskSpacePoint,
+    MultiRobotModel, ObstacleId, PayloadId, PlanarDrive, PlanningGroup, Robot, RobotError, RobotId,
+    TaskPose, TaskSpacePoint,
 };
-pub use trajectory::{
-    CubicSplinePath, JerkLimitedTrajectory, ToppraTrajectory, TrajectorySample,
-};
+pub use scene::{EsdfConfig, ObstacleHandle, ObstacleOptions, SceneError, WorldScene};
+pub use trajectory::{CubicSplinePath, JerkLimitedTrajectory, ToppraTrajectory, TrajectorySample};
 
 #[cfg(test)]
 mod tests {
@@ -258,8 +257,8 @@ mod tests {
                 let pose_plus = buf_plus.frame_pose(target_frame);
                 let pose_minus = buf_minus.frame_pose(target_frame);
 
-                let v_fd = (pose_plus.translation.vector - pose_minus.translation.vector)
-                    / (2.0 * eps);
+                let v_fd =
+                    (pose_plus.translation.vector - pose_minus.translation.vector) / (2.0 * eps);
                 let w_fd = (pose_plus.rotation * pose_minus.rotation.inverse()).scaled_axis()
                     / (2.0 * eps);
 
@@ -321,7 +320,15 @@ mod tests {
         // Verify that the distance Jacobian matches finite differences of the witness distance
         let obs_witness = witnesses
             .iter()
-            .find(|w| matches!(w.pair, CollidingPair::LinkToObstacle { link: LinkId(2), .. }))
+            .find(|w| {
+                matches!(
+                    w.pair,
+                    CollidingPair::LinkToObstacle {
+                        link: LinkId(2),
+                        ..
+                    }
+                )
+            })
             .expect("expected witness between left forearm link and obstacle");
 
         let mut j_dist = vec![0.0; model.dof()];
@@ -441,7 +448,9 @@ mod tests {
             epsilon = 1e-3
         );
         assert_relative_eq!(
-            buf.frame_pose(right_arm.end_effectors[0]).translation.vector,
+            buf.frame_pose(right_arm.end_effectors[0])
+                .translation
+                .vector,
             right_pose.translation.vector,
             epsilon = 1e-3
         );
@@ -523,8 +532,7 @@ mod tests {
                 ),
             );
         }
-        let mut servo =
-            ReactiveServoController::new(&model, &env, ReactiveServoConfig::default());
+        let mut servo = ReactiveServoController::new(&model, &env, ReactiveServoConfig::default());
         let mut dq_cmd = [0.0; 6];
         servo
             .step(
@@ -625,7 +633,8 @@ mod tests {
 
         #[cfg(feature = "gpu")]
         {
-            let gpu_backend = WgpuBatchBackend::new().expect("wgpu backend should initialize and compile rollout.wgsl");
+            let gpu_backend = WgpuBatchBackend::new()
+                .expect("wgpu backend should initialize and compile rollout.wgsl");
             let mut gpu_spheres = vec![[0.0_f32; 4]; batch_size * num_spheres];
             let mut gpu_ees = vec![[0.0_f32; 7]; batch_size * num_ees];
             let mut gpu_costs = vec![0.0_f32; batch_size];
@@ -711,10 +720,7 @@ mod tests {
         );
 
         let mut esdf = EsdfGridF32::new([-1.2, -1.2, -0.5], 0.04, [60, 60, 50], 1.0);
-        esdf.add_sphere_obstacle(
-            [obs_pos.x as f32, obs_pos.y as f32, obs_pos.z as f32],
-            0.14,
-        );
+        esdf.add_sphere_obstacle([obs_pos.x as f32, obs_pos.y as f32, obs_pos.z as f32], 0.14);
 
         let flat_model = FlatRobotModelF32::compile(&model, &env);
         let backend = CpuSimdBatchBackend;
@@ -776,9 +782,18 @@ mod tests {
             }
         }
         let mut init_costs = vec![0.0_f32; h];
-        backend.collision_cost_batch_f32(&flat_model, Some(&esdf), &init_batch, 0.14, &mut init_costs);
+        backend.collision_cost_batch_f32(
+            &flat_model,
+            Some(&esdf),
+            &init_batch,
+            0.14,
+            &mut init_costs,
+        );
         let init_total_coll: f32 = init_costs.iter().sum();
-        assert!(init_total_coll > 0.0, "straight line should intersect obstacle activation zone");
+        assert!(
+            init_total_coll > 0.0,
+            "straight line should intersect obstacle activation zone"
+        );
 
         let opt_traj = mppi.optimize(&backend, &model, &flat_model, Some(&esdf), &start, &goal);
         assert_eq!(opt_traj.len(), h);
@@ -792,7 +807,13 @@ mod tests {
             }
         }
         let mut opt_costs = vec![0.0_f32; h];
-        backend.collision_cost_batch_f32(&flat_model, Some(&esdf), &opt_batch, 0.14, &mut opt_costs);
+        backend.collision_cost_batch_f32(
+            &flat_model,
+            Some(&esdf),
+            &opt_batch,
+            0.14,
+            &mut opt_costs,
+        );
         let opt_total_coll: f32 = opt_costs.iter().sum();
         assert!(
             opt_total_coll < init_total_coll * 0.25,
@@ -1238,8 +1259,14 @@ mod tests {
         let mut servo_prio = ReactiveServoController::new(&model, &env, cfg_prio);
         let mut dq_cmd = [0.0; 6];
         let targets_approach = [
-            ServoTarget::twist(left_tcp, SVector::<f64, 6>::new(0.0, -0.35, 0.0, 0.0, 0.0, 0.0)),
-            ServoTarget::twist(right_tcp, SVector::<f64, 6>::new(0.0, 0.35, 0.0, 0.0, 0.0, 0.0)),
+            ServoTarget::twist(
+                left_tcp,
+                SVector::<f64, 6>::new(0.0, -0.35, 0.0, 0.0, 0.0, 0.0),
+            ),
+            ServoTarget::twist(
+                right_tcp,
+                SVector::<f64, 6>::new(0.0, 0.35, 0.0, 0.0, 0.0, 0.0),
+            ),
         ];
         servo_prio
             .step(
@@ -1257,8 +1284,12 @@ mod tests {
         model.forward_kinematics(&q_sym, &mut buf).unwrap();
         let mut j_l = DMatrix::<f64>::zeros(6, 6);
         let mut j_r = DMatrix::<f64>::zeros(6, 6);
-        model.geometric_jacobian(&buf, left_tcp, j_l.as_view_mut()).unwrap();
-        model.geometric_jacobian(&buf, right_tcp, j_r.as_view_mut()).unwrap();
+        model
+            .geometric_jacobian(&buf, left_tcp, j_l.as_view_mut())
+            .unwrap();
+        model
+            .geometric_jacobian(&buf, right_tcp, j_r.as_view_mut())
+            .unwrap();
         let dq_vec = nalgebra::DVector::from_column_slice(&dq_cmd);
         let v_l = (&j_l * &dq_vec)[1]; // Y velocity of left TCP (desires -0.35)
         let v_r = (&j_r * &dq_vec)[1]; // Y velocity of right TCP (desires +0.35)
@@ -1592,8 +1623,10 @@ mod tests {
                 nalgebra::UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 0.45),
             ),
         );
-        let cyl_rot =
-            nalgebra::UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f64::consts::FRAC_PI_2);
+        let cyl_rot = nalgebra::UnitQuaternion::from_axis_angle(
+            &Vector3::x_axis(),
+            std::f64::consts::FRAC_PI_2,
+        );
         env.add_obstacle(
             SharedShape::new(Cylinder::new(0.10, 0.04)),
             Isometry3::from_parts(Translation3::new(0.25, 0.0, 0.20), cyl_rot),
@@ -1604,9 +1637,17 @@ mod tests {
 
         // Interior of box and cylinder must be negative
         let (d_box, _) = esdf.sample_distance_and_gradient([0.0, 0.0, 0.20]).unwrap();
-        let (d_cyl, _) = esdf.sample_distance_and_gradient([0.25, 0.0, 0.20]).unwrap();
-        assert!(d_box < -0.02, "expected negative distance inside box, got {d_box}");
-        assert!(d_cyl < -0.01, "expected negative distance inside cylinder, got {d_cyl}");
+        let (d_cyl, _) = esdf
+            .sample_distance_and_gradient([0.25, 0.0, 0.20])
+            .unwrap();
+        assert!(
+            d_box < -0.02,
+            "expected negative distance inside box, got {d_box}"
+        );
+        assert!(
+            d_cyl < -0.01,
+            "expected negative distance inside cylinder, got {d_cyl}"
+        );
 
         // Move box via set_obstacle_pose and re-carve
         assert!(env.set_obstacle_pose(box_id, Isometry3::translation(-0.15, 0.0, 0.20)));
@@ -1614,9 +1655,14 @@ mod tests {
         assert!(esdf.distances.iter().all(|&d| (d - 1.0).abs() < 1e-6));
         esdf.carve_collision_environment(&env);
         let (d_old, _) = esdf.sample_distance_and_gradient([0.0, 0.0, 0.20]).unwrap();
-        let (d_new, _) = esdf.sample_distance_and_gradient([-0.15, 0.0, 0.20]).unwrap();
+        let (d_new, _) = esdf
+            .sample_distance_and_gradient([-0.15, 0.0, 0.20])
+            .unwrap();
         assert!(d_old > 0.04, "old box location should be free, got {d_old}");
-        assert!(d_new < -0.02, "moved box location should be interior, got {d_new}");
+        assert!(
+            d_new < -0.02,
+            "moved box location should be interior, got {d_new}"
+        );
     }
 
     #[test]
@@ -1648,8 +1694,22 @@ mod tests {
             num_iterations: 8,
             ..MppiConfig::default()
         });
-        let trace = opt.optimize_with_trace(&CpuSimdBatchBackend, &model, &flat, Some(&esdf), &start, &goal);
-        let nominal = opt.optimize(&CpuSimdBatchBackend, &model, &flat, Some(&esdf), &start, &goal);
+        let trace = opt.optimize_with_trace(
+            &CpuSimdBatchBackend,
+            &model,
+            &flat,
+            Some(&esdf),
+            &start,
+            &goal,
+        );
+        let nominal = opt.optimize(
+            &CpuSimdBatchBackend,
+            &model,
+            &flat,
+            Some(&esdf),
+            &start,
+            &goal,
+        );
 
         assert_eq!(trace.nominal, nominal);
         assert_eq!(trace.final_rollouts.len(), 16);
@@ -1757,7 +1817,17 @@ mod tests {
             let t = (step as f64) * 0.005;
             traj.sample_into(t, &mut q_ref, &mut dq_ref, &mut ddq_ref);
             servo_obs
-                .step_joint_reference(&model, &env, &q, &dq, &q_ref, &dq_ref, 8.0, None, &mut dq_cmd)
+                .step_joint_reference(
+                    &model,
+                    &env,
+                    &q,
+                    &dq,
+                    &q_ref,
+                    &dq_ref,
+                    8.0,
+                    None,
+                    &mut dq_cmd,
+                )
                 .unwrap();
             dq.copy_from_slice(&dq_cmd);
             for (q_k, &dq_k) in q.iter_mut().zip(dq_cmd.iter()) {
@@ -1931,7 +2001,12 @@ mod tests {
         let mut sph_res = vec![[0.0_f32; 4]; 24 * flat.spheres.len()];
         let mut ee_res = vec![[0.0_f32; 7]; 24 * flat.end_effectors.len()];
 
-        CpuSimdBatchBackend.forward_kinematics_batch_f32(&flat, &q_batch, &mut sph_cpu, &mut ee_cpu);
+        CpuSimdBatchBackend.forward_kinematics_batch_f32(
+            &flat,
+            &q_batch,
+            &mut sph_cpu,
+            &mut ee_cpu,
+        );
         resident.forward_kinematics_batch_f32(&flat, &q_batch, &mut sph_res, &mut ee_res);
         for (a, b) in ee_cpu.iter().zip(ee_res.iter()) {
             for k in 0..7 {
@@ -1941,7 +2016,13 @@ mod tests {
 
         let mut costs_cpu = vec![0.0_f32; 24];
         let mut costs_res = vec![0.0_f32; 24];
-        CpuSimdBatchBackend.collision_cost_batch_f32(&flat, Some(&esdf), &q_batch, 0.08, &mut costs_cpu);
+        CpuSimdBatchBackend.collision_cost_batch_f32(
+            &flat,
+            Some(&esdf),
+            &q_batch,
+            0.08,
+            &mut costs_cpu,
+        );
         resident.collision_cost_batch_f32(&flat, Some(&esdf), &q_batch, 0.08, &mut costs_res);
         for (c0, c1) in costs_cpu.iter().zip(costs_res.iter()) {
             assert_relative_eq!(*c0, *c1, epsilon = 1e-4);
@@ -1951,8 +2032,14 @@ mod tests {
         let goal_q = [0.25, 0.5, -0.2, -0.25, 0.5, -0.2];
         model.forward_kinematics(&goal_q, &mut buf).unwrap();
         let targets = [
-            TaskPose::new(left_arm.end_effectors[0], *buf.frame_pose(left_arm.end_effectors[0])),
-            TaskPose::new(right_arm.end_effectors[0], *buf.frame_pose(right_arm.end_effectors[0])),
+            TaskPose::new(
+                left_arm.end_effectors[0],
+                *buf.frame_pose(left_arm.end_effectors[0]),
+            ),
+            TaskPose::new(
+                right_arm.end_effectors[0],
+                *buf.frame_pose(right_arm.end_effectors[0]),
+            ),
         ];
         let seed = [0.0, 0.1, 0.1, 0.0, 0.1, 0.1];
         let q_ik = BatchIkSolver::new(20)
@@ -1965,7 +2052,14 @@ mod tests {
             num_iterations: 4,
             ..MppiConfig::default()
         });
-        let traj = mppi.optimize(&resident, &model, &flat, Some(&esdf), &seed, q_ik.as_slice());
+        let traj = mppi.optimize(
+            &resident,
+            &model,
+            &flat,
+            Some(&esdf),
+            &seed,
+            q_ik.as_slice(),
+        );
         assert_eq!(traj.len(), 8);
     }
 }

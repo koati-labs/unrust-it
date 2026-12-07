@@ -3,28 +3,34 @@
 
 use crate::error::PerceptionError;
 use nalgebra::{Point3, UnitVector3, Vector3};
+#[cfg(feature = "io")]
 use serde::{Deserialize, Serialize};
 use std::f64::consts::FRAC_PI_2;
 
+#[cfg(feature = "io")]
 fn default_depth_scale() -> f64 {
     0.001
 }
 
+#[cfg(feature = "io")]
 fn default_min_range() -> f64 {
     0.1
 }
 
+#[cfg(feature = "io")]
 fn default_max_range() -> f64 {
     6.0
 }
 
+#[cfg(feature = "io")]
 fn default_noise_std() -> f64 {
     0.005
 }
 
 /// Camera lens distortion model.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "io", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "io", serde(tag = "kind", rename_all = "snake_case"))]
 pub enum CameraModel {
     /// Ideal distortion-free pinhole projection.
     #[default]
@@ -40,7 +46,7 @@ pub enum CameraModel {
         /// Tangential coefficient $p_2$.
         p2: f64,
         /// Radial coefficient $k_3$.
-        #[serde(default)]
+        #[cfg_attr(feature = "io", serde(default))]
         k3: f64,
     },
     /// Equidistant fisheye Kannala-Brandt distortion ($\theta_d = \theta(1 + k_1\theta^2 + k_2\theta^4 + k_3\theta^6 + k_4\theta^8)$).
@@ -57,7 +63,8 @@ pub enum CameraModel {
 }
 
 /// Monocular / RGB-D camera intrinsics in standard optical coordinates (`+Z` forward, `+X` right, `+Y` down).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "io", derive(Serialize, Deserialize))]
 pub struct CameraIntrinsics {
     /// Image width in pixels.
     pub width: u32,
@@ -72,19 +79,19 @@ pub struct CameraIntrinsics {
     /// Principal point Y coordinate in pixels.
     pub cy: f64,
     /// Scale converting raw depth integers (`u16`) to meters (default `0.001` = 1 mm/LSB).
-    #[serde(default = "default_depth_scale")]
+    #[cfg_attr(feature = "io", serde(default = "default_depth_scale"))]
     pub depth_scale: f64,
     /// Minimum valid depth range in meters.
-    #[serde(default = "default_min_range")]
+    #[cfg_attr(feature = "io", serde(default = "default_min_range"))]
     pub min_range_m: f64,
     /// Maximum valid depth range in meters.
-    #[serde(default = "default_max_range")]
+    #[cfg_attr(feature = "io", serde(default = "default_max_range"))]
     pub max_range_m: f64,
     /// Nominal 1-sigma depth measurement noise in meters.
-    #[serde(default = "default_noise_std")]
+    #[cfg_attr(feature = "io", serde(default = "default_noise_std"))]
     pub depth_noise_std_m: f64,
     /// Lens distortion model.
-    #[serde(default)]
+    #[cfg_attr(feature = "io", serde(default))]
     pub model: CameraModel,
 }
 
@@ -251,11 +258,8 @@ impl CameraIntrinsics {
                         if f.abs() < 1e-13 {
                             break;
                         }
-                        let df = 1.0
-                            + 3.0 * k1 * t2
-                            + 5.0 * k2 * t4
-                            + 7.0 * k3 * t6
-                            + 9.0 * k4 * t8;
+                        let df =
+                            1.0 + 3.0 * k1 * t2 + 5.0 * k2 * t4 + 7.0 * k3 * t6 + 9.0 * k4 * t8;
                         if df.abs() < 1e-12 || !df.is_finite() {
                             return None;
                         }
@@ -286,7 +290,8 @@ impl CameraIntrinsics {
 }
 
 /// 2D or 3D spinning / solid-state LiDAR beam geometry intrinsics.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "io", derive(Serialize, Deserialize))]
 pub struct LidarIntrinsics {
     /// Minimum horizontal scan azimuth in radians (e.g. `-PI`).
     pub azimuth_min_rad: f64,
@@ -295,13 +300,13 @@ pub struct LidarIntrinsics {
     /// Number of horizontal azimuth steps per full scan sweep.
     pub azimuth_steps: u32,
     /// Minimum valid return range in meters.
-    #[serde(default = "default_min_range")]
+    #[cfg_attr(feature = "io", serde(default = "default_min_range"))]
     pub min_range_m: f64,
     /// Maximum valid return range in meters.
-    #[serde(default = "default_max_range")]
+    #[cfg_attr(feature = "io", serde(default = "default_max_range"))]
     pub max_range_m: f64,
     /// Nominal 1-sigma range noise in meters.
-    #[serde(default = "default_noise_std")]
+    #[cfg_attr(feature = "io", serde(default = "default_noise_std"))]
     pub range_noise_std_m: f64,
     /// Vertical elevation angle in radians for each laser ring (length 1 for 2D LiDAR).
     pub beam_elevations_rad: Vec<f64>,
@@ -376,20 +381,21 @@ impl LidarIntrinsics {
 }
 
 /// mmWave Radar field-of-view and Doppler velocity intrinsics.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "io", derive(Serialize, Deserialize))]
 pub struct RadarIntrinsics {
     /// Total horizontal azimuth field of view in radians (symmetric `±azimuth_fov_rad/2`).
     pub azimuth_fov_rad: f64,
     /// Total vertical elevation field of view in radians (symmetric `±elevation_fov_rad/2`).
     pub elevation_fov_rad: f64,
     /// Minimum detection range in meters.
-    #[serde(default = "default_min_range")]
+    #[cfg_attr(feature = "io", serde(default = "default_min_range"))]
     pub min_range_m: f64,
     /// Maximum detection range in meters.
-    #[serde(default = "default_max_range")]
+    #[cfg_attr(feature = "io", serde(default = "default_max_range"))]
     pub max_range_m: f64,
     /// Nominal 1-sigma range noise in meters.
-    #[serde(default = "default_noise_std")]
+    #[cfg_attr(feature = "io", serde(default = "default_noise_std"))]
     pub range_noise_std_m: f64,
     /// Radial Doppler velocity bin resolution in m/s.
     pub doppler_resolution_mps: f64,
@@ -456,8 +462,9 @@ impl RadarIntrinsics {
 }
 
 /// Tagged union of supported sensor intrinsic models.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "io", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "io", serde(tag = "kind", rename_all = "snake_case"))]
 pub enum SensorIntrinsics {
     /// RGB-D / monocular camera.
     Camera(CameraIntrinsics),

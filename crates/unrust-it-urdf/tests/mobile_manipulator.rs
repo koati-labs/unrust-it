@@ -13,8 +13,8 @@ use unrust_it::{
     BatchMppiOptimizer, BatchRolloutBackend, CollisionEnvironment, Configuration,
     CpuSimdBatchBackend, EsdfGridF32, FlatRobotModelF32, FrameId, GeometryTier, JointLimit,
     JointType, LinkGeometry, MppiConfig, MultiRobotModel, PathPlanner, PlanarDrive,
-    ReactiveServoConfig, ReactiveServoController, Robot, RobotId, RrtPlanner, ServoTarget,
-    Target, TaskPose, JOINT_KIND_FLOATING, JOINT_KIND_PLANAR,
+    ReactiveServoConfig, ReactiveServoController, Robot, RobotId, RrtPlanner, ServoTarget, Target,
+    TaskPose, JOINT_KIND_FLOATING, JOINT_KIND_PLANAR,
 };
 use unrust_it_urdf::add_urdf_to_scene_with_parent;
 
@@ -392,7 +392,11 @@ fn flat_f32_simd_and_gt64_link_rollout_match_f64_for_planar_and_floating() {
         &mut big_spheres,
         &mut big_ees,
     );
-    assert_relative_eq!(big_spheres.last().unwrap()[0], 72.0 * 0.05 + 0.02, epsilon = 2e-2);
+    assert_relative_eq!(
+        big_spheres.last().unwrap()[0],
+        72.0 * 0.05 + 0.02,
+        epsilon = 2e-2
+    );
 }
 
 #[test]
@@ -523,7 +527,15 @@ fn diff_drive_mobile_manipulator_ik_and_cbf_servo_around_obstacle() {
 
     for _ in 0..80 {
         servo
-            .step(&model, &env, &q, &v, std::slice::from_ref(&target), None, &mut v_cmd)
+            .step(
+                &model,
+                &env,
+                &q,
+                &v,
+                std::slice::from_ref(&target),
+                None,
+                &mut v_cmd,
+            )
             .unwrap();
         let yaw = q[2];
         model.integrate_velocity(&q, &v_cmd, 0.02, &mut q_next);
@@ -549,7 +561,8 @@ fn diff_drive_mobile_manipulator_ik_and_cbf_servo_around_obstacle() {
     // Confirm the mobile manipulator actually made progress toward the target
     model.forward_kinematics(&q, &mut buf).unwrap();
     let d_start = (Point3::new(0.10, 0.0, 1.0).coords - target_pose.translation.vector).norm();
-    let d_end = (buf.frame_pose(ee_frame).translation.vector - target_pose.translation.vector).norm();
+    let d_end =
+        (buf.frame_pose(ee_frame).translation.vector - target_pose.translation.vector).norm();
     assert!(
         d_end < d_start - 0.3,
         "mobile manipulator should advance toward target while avoiding obstacle (d_start={d_start:.3}, d_end={d_end:.3})"

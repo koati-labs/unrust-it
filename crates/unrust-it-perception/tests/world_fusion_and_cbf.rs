@@ -18,9 +18,9 @@ use unrust_it::{
     ReactiveServoController, WorldScene,
 };
 use unrust_it_perception::{
-    CompensatedRadarDetection, CvEkfConfig, DynamicVoxelConfig, DynamicVoxelGrid,
-    FilteredCloudSoA, MultiTargetCvEkf, PointTag, RoiClusterConfig, RoiClusterScratch,
-    TrackedObstacleSnapshot, WorldFusionConfig, WorldFusionEngine, MAX_TRACKED_OBSTACLES,
+    CompensatedRadarDetection, CvEkfConfig, DynamicVoxelConfig, DynamicVoxelGrid, FilteredCloudSoA,
+    MultiTargetCvEkf, PointTag, RoiClusterConfig, RoiClusterScratch, TrackedObstacleSnapshot,
+    WorldFusionConfig, WorldFusionEngine, MAX_TRACKED_OBSTACLES,
 };
 use unrust_it_urdf::load_urdf_str;
 use unrust_it_urdf::presets::ARM_4DOF_URDF;
@@ -118,31 +118,58 @@ fn radar_predictive_capsule_edt_and_static_dynamic_esdf_composition() {
     assert!(grid.is_occupied(13, 10, 4));
     assert!(grid.is_occupied(15, 10, 4));
 
-    let mut dyn_esdf = EsdfGridF32::new(cfg.origin, cfg.voxel_size, cfg.dims, cfg.truncation_distance_m);
+    let mut dyn_esdf = EsdfGridF32::new(
+        cfg.origin,
+        cfg.voxel_size,
+        cfg.dims,
+        cfg.truncation_distance_m,
+    );
     grid.compute_dynamic_esdf_into(&mut dyn_esdf).unwrap();
 
     // Distance at occupied voxel center should be <= 0, and 0.4 m away along +Y should be ~0.35 m
-    let (d_occ, _) = dyn_esdf.sample_distance_and_gradient([0.05, 0.05, 0.45]).unwrap();
+    let (d_occ, _) = dyn_esdf
+        .sample_distance_and_gradient([0.05, 0.05, 0.45])
+        .unwrap();
     assert!(d_occ <= 0.0, "expected <= 0 at occupied voxel, got {d_occ}");
-    let (d_far, _) = dyn_esdf.sample_distance_and_gradient([0.05, 0.45, 0.45]).unwrap();
+    let (d_far, _) = dyn_esdf
+        .sample_distance_and_gradient([0.05, 0.45, 0.45])
+        .unwrap();
     assert!(
         (d_far - 0.35).abs() < 0.08,
         "expected ~0.35 m at 0.40 m from occupied voxel center, got {d_far}"
     );
 
     // Static ESDF with a separate obstacle at (-0.55, 0.05, 0.45)
-    let mut static_esdf =
-        EsdfGridF32::new(cfg.origin, cfg.voxel_size, cfg.dims, cfg.truncation_distance_m);
+    let mut static_esdf = EsdfGridF32::new(
+        cfg.origin,
+        cfg.voxel_size,
+        cfg.dims,
+        cfg.truncation_distance_m,
+    );
     static_esdf.add_sphere_obstacle([-0.55, 0.05, 0.45], 0.10);
 
-    let mut fused =
-        EsdfGridF32::new(cfg.origin, cfg.voxel_size, cfg.dims, cfg.truncation_distance_m);
+    let mut fused = EsdfGridF32::new(
+        cfg.origin,
+        cfg.voxel_size,
+        cfg.dims,
+        cfg.truncation_distance_m,
+    );
     DynamicVoxelGrid::compose_static_and_dynamic_esdf(&static_esdf, &dyn_esdf, &mut fused).unwrap();
 
-    let (d_static_site, _) = fused.sample_distance_and_gradient([-0.55, 0.05, 0.45]).unwrap();
-    let (d_dyn_site, _) = fused.sample_distance_and_gradient([0.35, 0.05, 0.45]).unwrap();
-    assert!(d_static_site < 0.0, "fused ESDF must retain static obstacles");
-    assert!(d_dyn_site <= 0.0, "fused ESDF must include dynamic radar capsule");
+    let (d_static_site, _) = fused
+        .sample_distance_and_gradient([-0.55, 0.05, 0.45])
+        .unwrap();
+    let (d_dyn_site, _) = fused
+        .sample_distance_and_gradient([0.35, 0.05, 0.45])
+        .unwrap();
+    assert!(
+        d_static_site < 0.0,
+        "fused ESDF must retain static obstacles"
+    );
+    assert!(
+        d_dyn_site <= 0.0,
+        "fused ESDF must include dynamic radar capsule"
+    );
 }
 
 #[test]
@@ -232,7 +259,10 @@ fn closed_loop_dynamic_obstacle_triggers_velocity_cbf_and_replanning() {
 
     // Locate the arm's end-effector at q_start to place a dynamic obstacle approaching it
     let mut tf_buf = scene.create_transform_buffer();
-    scene.model().forward_kinematics(&q_start, &mut tf_buf).unwrap();
+    scene
+        .model()
+        .forward_kinematics(&q_start, &mut tf_buf)
+        .unwrap();
     let tip_frame = FrameId((scene.model().frame_graph().num_frames() - 1) as u16);
     let tip_pos = tf_buf.frame_pose(tip_frame).translation.vector;
 
@@ -330,7 +360,10 @@ fn closed_loop_dynamic_obstacle_triggers_velocity_cbf_and_replanning() {
         .zip(q_goal.iter())
         .map(|(&a, &b)| 0.5 * (a + b))
         .collect();
-    scene.model().forward_kinematics(&q_mid, &mut tf_buf).unwrap();
+    scene
+        .model()
+        .forward_kinematics(&q_mid, &mut tf_buf)
+        .unwrap();
     let mid_tip = tf_buf.frame_pose(tip_frame).translation.vector;
 
     let q_start_cb = q_start.clone();
@@ -366,10 +399,7 @@ fn closed_loop_dynamic_obstacle_triggers_velocity_cbf_and_replanning() {
 
         // Verify fused ESDF reflects the dynamic obstacle and can drive BatchMppiOptimizer
         if (time_s - 0.04).abs() < 0.025 {
-            let (d_dyn, _) = fusion
-                .fused_esdf()
-                .sample_distance_and_gradient(p)
-                .unwrap();
+            let (d_dyn, _) = fusion.fused_esdf().sample_distance_and_gradient(p).unwrap();
             assert!(d_dyn <= 0.05, "fused ESDF should detect dynamic obstacle");
             let flat = FlatRobotModelF32::compile(world.model(), world.env());
             let backend = CpuSimdBatchBackend;
@@ -387,7 +417,11 @@ fn closed_loop_dynamic_obstacle_triggers_velocity_cbf_and_replanning() {
                 &q_start_cb,
                 &q_goal_cb,
             );
-            assert_eq!(traj.len(), 8, "MPPI replanning over fused ESDF should succeed");
+            assert_eq!(
+                traj.len(),
+                8,
+                "MPPI replanning over fused ESDF should succeed"
+            );
         }
 
         let changed = fusion.sync_tracked_obstacles_to_scene(world)?;

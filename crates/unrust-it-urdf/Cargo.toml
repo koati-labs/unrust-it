@@ -6,15 +6,21 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["gltf"]
+# glTF 2.0 / GLB mesh import (pulls in `serde_json`).
+gltf = ["dep:serde_json"]
+
 [dependencies]
 glamx.workspace = true
 nalgebra.workspace = true
 parry3d.workspace = true
 roxmltree.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 smallvec.workspace = true
 thiserror.workspace = true
 unrust-it.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
+serde_json.workspace = true

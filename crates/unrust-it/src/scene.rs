@@ -7,9 +7,7 @@ use crate::collision::{
     Obstacle,
 };
 use crate::kinematics::TransformBuffer;
-use crate::robot::{
-    AttachedPayload, LinkId, MultiRobotModel, ObstacleId, PayloadId, RobotError,
-};
+use crate::robot::{AttachedPayload, LinkId, MultiRobotModel, ObstacleId, PayloadId, RobotError};
 use nalgebra::Isometry3;
 use parry3d::shape::SharedShape;
 use std::collections::HashMap;
@@ -451,7 +449,11 @@ impl WorldScene {
             name: name.clone(),
             handle,
             carve_esdf: options.carve_esdf,
-            carved_aabb: if options.carve_esdf { carved_aabb } else { None },
+            carved_aabb: if options.carve_esdf {
+                carved_aabb
+            } else {
+                None
+            },
         });
         self.by_name.insert(name, handle);
         self.bvh_dirty = true;
@@ -859,7 +861,8 @@ impl WorldScene {
 
         // Pass 1: Clear ALL dirty voxel boxes before any re-carving so overlapping boxes
         // never erase shapes re-carved by neighboring dirty boxes.
-        let mut voxel_boxes: Vec<([usize; 3], [usize; 3])> = Vec::with_capacity(dirty_regions.len());
+        let mut voxel_boxes: Vec<([usize; 3], [usize; 3])> =
+            Vec::with_capacity(dirty_regions.len());
         for (min_w, max_w) in &dirty_regions {
             if let Some((min_idx, max_idx)) = esdf.voxel_region_for_world_aabb(*min_w, *max_w) {
                 esdf.clear_region(min_idx, max_idx, self.esdf_truncation);
@@ -1115,7 +1118,11 @@ mod tests {
         scene
             .update_obstacle_pose(h_ball, Isometry3::translation(-0.25, 0.22, 0.55))
             .unwrap();
-        assert_esdf_exact(&scene, esdf_cfg, "after moving ball away from overlapping box");
+        assert_esdf_exact(
+            &scene,
+            esdf_cfg,
+            "after moving ball away from overlapping box",
+        );
 
         // 3. Replace box shape (Cuboid -> larger Ball)
         scene
@@ -1290,7 +1297,14 @@ mod tests {
             collision_weight: 250.0,
             ..MppiConfig::default()
         });
-        let traj = mppi.optimize(&CpuSimdBatchBackend, scene.model(), &flat, scene.esdf(), &start, &goal);
+        let traj = mppi.optimize(
+            &CpuSimdBatchBackend,
+            scene.model(),
+            &flat,
+            scene.esdf(),
+            &start,
+            &goal,
+        );
         assert_eq!(traj.len(), 12);
 
         // Verify trajectory avoids the newly moved obstacle in exact Convex checks

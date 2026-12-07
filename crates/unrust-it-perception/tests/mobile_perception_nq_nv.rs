@@ -227,7 +227,11 @@ fn diff_drive_nq9_nv8_history_deskew_self_filter_and_fusion() {
         &mut comp_dets,
     )
     .expect("compensate radar nq=9 nv=8");
-    assert_relative_eq!(comp_dets[0].radial_velocity_world_mps, 0.0_f32, epsilon = 1e-3);
+    assert_relative_eq!(
+        comp_dets[0].radial_velocity_world_mps,
+        0.0_f32,
+        epsilon = 1e-3
+    );
 
     // Verify RobotSelfFilter accepts nq=9, nv=8.
     let mut self_filter = RobotSelfFilter::new(&model, &env, SelfFilterConfig::default(), 64);

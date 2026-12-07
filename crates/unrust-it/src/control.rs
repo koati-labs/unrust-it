@@ -6,6 +6,7 @@ use crate::collision::{
     SignedDistanceWitness,
 };
 use crate::kinematics::KinematicsError;
+use crate::linalg::cholesky_solve_in_place;
 use crate::manifold::ConstraintManifold;
 use crate::robot::{
     FrameId, JointType, LinkId, MultiRobotModel, PlanarDrive, PlanningGroup, RobotError, RobotId,
@@ -237,7 +238,14 @@ impl ReactiveServoController {
         let num_ackermann = model
             .joints()
             .iter()
-            .filter(|j| matches!(j.joint_type, JointType::Planar { drive: PlanarDrive::Ackermann { .. } }))
+            .filter(|j| {
+                matches!(
+                    j.joint_type,
+                    JointType::Planar {
+                        drive: PlanarDrive::Ackermann { .. }
+                    }
+                )
+            })
             .count();
         let witness_cap = (model.num_links() * (env.obstacles.len().min(64) + 8)
             + env.attached_payloads().len() * 16)
@@ -284,14 +292,7 @@ impl ReactiveServoController {
         out_dq_cmd: &mut [f64],
     ) -> Result<(), ControlError> {
         self.step_internal(
-            model,
-            env,
-            q_current,
-            dq_current,
-            targets,
-            None,
-            manifold,
-            out_dq_cmd,
+            model, env, q_current, dq_current, targets, None, manifold, out_dq_cmd,
         )
     }
 
@@ -376,7 +377,8 @@ impl ReactiveServoController {
 
         // 1. Evaluate FK and query all signed distance witnesses within max configured activation distance
         let vel_lookahead = (env.max_obstacle_speed() / self.config.cbf_gamma.max(1e-3)).min(0.5);
-        let max_act = env.max_activation_distance(self.config.cbf_activation_distance) + vel_lookahead;
+        let max_act =
+            env.max_activation_distance(self.config.cbf_activation_distance) + vel_lookahead;
         env.query_signed_distances(
             model,
             q_current,
@@ -548,7 +550,8 @@ impl ReactiveServoController {
             }
             self.v_des_buf.clear();
             self.j_task_buf.clear();
-            self.v_des_buf.reserve(m.saturating_sub(self.v_des_buf.capacity()));
+            self.v_des_buf
+                .reserve(m.saturating_sub(self.v_des_buf.capacity()));
             self.j_task_buf
                 .reserve((m * dof).saturating_sub(self.j_task_buf.capacity()));
 
@@ -568,8 +571,7 @@ impl ReactiveServoController {
                 if let Some(des_pose) = desired_pose {
                     let curr_pose = self.workspace.transforms.frame_pose(*frame);
                     let pos_err = des_pose.translation.vector - curr_pose.translation.vector;
-                    let rot_err =
-                        (des_pose.rotation * curr_pose.rotation.inverse()).scaled_axis();
+                    let rot_err = (des_pose.rotation * curr_pose.rotation.inverse()).scaled_axis();
                     twist[0] += pose_gain * pos_err.x;
                     twist[1] += pose_gain * pos_err.y;
                     twist[2] += pose_gain * pos_err.z;
@@ -806,7 +808,14 @@ impl ReactiveServoController {
         let num_ackermann = model
             .joints()
             .iter()
-            .filter(|j| matches!(j.joint_type, JointType::Planar { drive: PlanarDrive::Ackermann { .. } }))
+            .filter(|j| {
+                matches!(
+                    j.joint_type,
+                    JointType::Planar {
+                        drive: PlanarDrive::Ackermann { .. }
+                    }
+                )
+            })
             .count();
         let max_cbf_rows = self.cbf_b_rhs.capacity().saturating_sub(2 * num_ackermann);
         if self.witnesses.len() > max_cbf_rows {
@@ -836,11 +845,7 @@ impl ReactiveServoController {
                 continue;
             }
 
-            w.compute_distance_jacobian(
-                model,
-                &self.workspace.transforms,
-                &mut self.j_dist_row,
-            );
+            w.compute_distance_jacobian(model, &self.workspace.transforms, &mut self.j_dist_row);
             let a_winv_a: f64 = self
                 .j_dist_row
                 .iter()
@@ -952,14 +957,11 @@ impl ReactiveServoController {
                                 .map(|(&jt, &v)| jt * v)
                                 .sum();
                             let dir_sign = if tan_dot_dq < -1e-6 { -1.0 } else { 1.0 };
-                            let prox = ((d_act - w.signed_distance)
-                                / (d_act - d_min).max(1e-4))
-                            .clamp(0.0, 1.0);
-                            let scale = dir_sign
-                                * self.config.tangential_curl_gain
-                                * prox
-                                * violation
-                                / (t_winv_t + 1e-4);
+                            let prox = ((d_act - w.signed_distance) / (d_act - d_min).max(1e-4))
+                                .clamp(0.0, 1.0);
+                            let scale =
+                                dir_sign * self.config.tangential_curl_gain * prox * violation
+                                    / (t_winv_t + 1e-4);
                             for k in 0..dof {
                                 self.curl_dq[k] +=
                                     scale * self.inv_dof_weights[k] * self.j_tan_row[k];
@@ -998,7 +1000,11 @@ impl ReactiveServoController {
                 continue;
             }
             let kappa_max = max_steer_rad.abs().tan() / wheelbase;
-            let sign = if self.dq_scratch[vi] >= 0.0 { 1.0 } else { -1.0 };
+            let sign = if self.dq_scratch[vi] >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
             let a_v = sign * kappa_max;
             let a_winv_a = a_v * a_v * self.inv_dof_weights[vi] + self.inv_dof_weights[vi + 1];
             if a_winv_a > 1e-12 {
@@ -1082,8 +1088,8 @@ impl ReactiveServoController {
                         && max_steer_rad.abs() < std::f64::consts::FRAC_PI_2 - 1e-3
                         && is_active(vi + 1)
                     {
-                        let w_cap = (max_steer_rad.abs().tan() / wheelbase)
-                            * self.dq_scratch[vi].abs();
+                        let w_cap =
+                            (max_steer_rad.abs().tan() / wheelbase) * self.dq_scratch[vi].abs();
                         self.dq_scratch[vi + 1] = self.dq_scratch[vi + 1]
                             .clamp(-w_cap, w_cap)
                             .clamp(self.lb[vi + 1], self.ub[vi + 1]);
@@ -1095,40 +1101,6 @@ impl ReactiveServoController {
         out_dq_cmd.copy_from_slice(&self.dq_scratch[..dof]);
         Ok(())
     }
-}
-
-fn cholesky_solve_in_place(n: usize, gram: &mut [f64], rhs: &mut [f64]) -> bool {
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = gram[i * n + j];
-            for k in 0..j {
-                sum -= gram[i * n + k] * gram[j * n + k];
-            }
-            if i == j {
-                if sum <= 1e-18 || !sum.is_finite() {
-                    return false;
-                }
-                gram[i * n + i] = sum.sqrt();
-            } else {
-                gram[i * n + j] = sum / gram[j * n + j];
-            }
-        }
-    }
-    for i in 0..n {
-        let mut sum = rhs[i];
-        for k in 0..i {
-            sum -= gram[i * n + k] * rhs[k];
-        }
-        rhs[i] = sum / gram[i * n + i];
-    }
-    for i in (0..n).rev() {
-        let mut sum = rhs[i];
-        for k in (i + 1)..n {
-            sum -= gram[k * n + i] * rhs[k];
-        }
-        rhs[i] = sum / gram[i * n + i];
-    }
-    true
 }
 
 #[inline]

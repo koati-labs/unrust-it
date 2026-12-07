@@ -10,6 +10,7 @@ use crate::collision::{
 };
 use crate::control::{ControlError, ReactiveServoConfig, ReactiveServoController, ServoTarget};
 use crate::kinematics::{KinematicsError, TransformBuffer};
+use crate::linalg::{dls_weighted_solve_into, DlsScratch};
 use crate::robot::{
     Configuration, MultiRobotModel, PlanningGroup, Robot, RobotError, TaskPose, TaskSpacePoint,
 };
@@ -667,7 +668,9 @@ impl TwoStageApproachPlanner {
         rrt.max_workspace_step = self.config.rrt_max_workspace_step;
         rrt.max_iterations = self.config.rrt_max_iterations;
         match group {
-            Some(grp) => rrt.plan_path_for_group(&robot, grp, start.clone(), Target::Joint(goal.clone())),
+            Some(grp) => {
+                rrt.plan_path_for_group(&robot, grp, start.clone(), Target::Joint(goal.clone()))
+            }
             None => rrt.plan_path(&robot, start.clone(), Target::Joint(goal.clone())),
         }
     }
@@ -868,7 +871,13 @@ impl TwoStageApproachPlanner {
         let mut servo = ReactiveServoController::new(model, env, servo_cfg);
         let servo_targets: Vec<ServoTarget> = targets
             .iter()
-            .map(|t| ServoTarget::pose(t.final_pose.frame, t.final_pose.pose, self.config.approach_pose_gain))
+            .map(|t| {
+                ServoTarget::pose(
+                    t.final_pose.frame,
+                    t.final_pose.pose,
+                    self.config.approach_pose_gain,
+                )
+            })
             .collect();
 
         let mut buf = model.create_transform_buffer();
@@ -970,6 +979,8 @@ impl TwoStageApproachPlanner {
             let m = 6 * targets.len();
             let mut err_vec = DVector::<f64>::zeros(m);
             let mut j_mat = DMatrix::<f64>::zeros(m, nv);
+            let mut dv = DVector::<f64>::zeros(nv);
+            let mut dls = DlsScratch::with_capacity(m);
             for _ in 0..15 {
                 if pos_err <= self.config.final_position_tolerance
                     && rot_err <= self.config.final_orientation_tolerance
@@ -999,15 +1010,17 @@ impl TwoStageApproachPlanner {
                     }
                 }
 
-                let mut gram = &j_mat * j_mat.transpose();
                 let lam_sq = 1e-6;
-                for r in 0..m {
-                    gram[(r, r)] += lam_sq;
-                }
-                let Some(chol) = gram.cholesky() else {
+                if !dls_weighted_solve_into(
+                    &j_mat,
+                    err_vec.as_slice(),
+                    lam_sq,
+                    None,
+                    &mut dls,
+                    dv.as_mut_slice(),
+                ) {
                     break;
-                };
-                let mut dv = j_mat.transpose() * chol.solve(&err_vec);
+                }
                 let max_step = 0.02;
                 let dv_inf = dv.amax();
                 if dv_inf > max_step {

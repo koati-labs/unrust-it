@@ -9,8 +9,8 @@ use parry3d::shape::TypedShape;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unrust_it::{FlatRobotModelF32, GeometryTier, LinkGeometry};
 use unrust_it_urdf::{
-    decompose_mesh, load_gltf_bytes, load_obj_bytes, load_stl_bytes, load_urdf_file,
-    DecompositionMode, MeshDecompositionConfig, TriangleMesh,
+    decompose_mesh, load_obj_bytes, load_stl_bytes, load_urdf_file, DecompositionMode,
+    MeshDecompositionConfig, TriangleMesh,
 };
 
 /// Generates an axis-aligned box triangle mesh spanning `[min, max]`.
@@ -89,6 +89,7 @@ fn encode_ascii_stl(mesh: &TriangleMesh) -> String {
     s
 }
 
+#[cfg(feature = "gltf")]
 fn encode_glb(mesh: &TriangleMesh) -> Vec<u8> {
     let mut bin = Vec::new();
     for v in &mesh.vertices {
@@ -170,13 +171,20 @@ fn parses_binary_stl_ascii_stl_obj_and_glb_consistently() {
     assert_eq!(m_obj.vertices.len(), 8);
     assert_eq!(m_obj.indices.len(), 12); // 6 quads -> 12 triangles
 
-    // 4. GLB (glTF 2.0 binary container)
-    let glb = encode_glb(&cube);
-    let m_glb = load_gltf_bytes(&glb, None).unwrap();
-    assert_eq!(m_glb.vertices.len(), 8);
-    assert_eq!(m_glb.indices.len(), 12);
+    #[allow(unused_mut)]
+    let mut meshes = vec![m_bin, m_asc, m_obj];
 
-    for m in [&m_bin, &m_asc, &m_obj, &m_glb] {
+    // 4. GLB (glTF 2.0 binary container)
+    #[cfg(feature = "gltf")]
+    {
+        let glb = encode_glb(&cube);
+        let m_glb = unrust_it_urdf::load_gltf_bytes(&glb, None).unwrap();
+        assert_eq!(m_glb.vertices.len(), 8);
+        assert_eq!(m_glb.indices.len(), 12);
+        meshes.push(m_glb);
+    }
+
+    for m in &meshes {
         let (lo, hi) = m.aabb().unwrap();
         assert!((lo[0] + 0.1).abs() < 1e-5 && (hi[0] - 0.1).abs() < 1e-5);
         assert!((lo[1] + 0.2).abs() < 1e-5 && (hi[1] - 0.2).abs() < 1e-5);
@@ -211,8 +219,7 @@ fn vhacd_decomposes_l_bracket_and_preserves_concave_notch() {
     // A probe sphere inside the open concave corner (0.28, 0.28, 0.05) must NOT collide with VHACD compound
     let vhacd_shape = vhacd.to_shared_shape();
     let probe_pt = glamx::DVec3::new(0.28, 0.28, 0.05);
-    let dist_vhacd = vhacd_shape
-        .distance_to_point(&parry3d::math::Pose::IDENTITY, probe_pt, true);
+    let dist_vhacd = vhacd_shape.distance_to_point(&parry3d::math::Pose::IDENTITY, probe_pt, true);
     assert!(
         dist_vhacd > 0.05,
         "concave notch point must remain free outside VHACD hulls (got dist={dist_vhacd})"

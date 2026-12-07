@@ -898,24 +898,20 @@ impl MultiRobotModel {
                 self.actuated_joints.push(joint_id);
                 self.q_local_offsets.push(offset);
                 let coord_lim = match joint_type {
-                    JointType::Planar { .. } if offset == 2 => {
-                        KinodynamicLimits::new(
-                            JointLimit::unbounded(),
-                            base_lim.max_velocity,
-                            base_lim.max_acceleration,
-                            base_lim.max_jerk,
-                            base_lim.max_effort,
-                        )
-                    }
-                    JointType::Floating if offset >= 3 => {
-                        KinodynamicLimits::new(
-                            JointLimit::new(-1.0 - 1e-6, 1.0 + 1e-6),
-                            base_lim.max_velocity,
-                            base_lim.max_acceleration,
-                            base_lim.max_jerk,
-                            base_lim.max_effort,
-                        )
-                    }
+                    JointType::Planar { .. } if offset == 2 => KinodynamicLimits::new(
+                        JointLimit::unbounded(),
+                        base_lim.max_velocity,
+                        base_lim.max_acceleration,
+                        base_lim.max_jerk,
+                        base_lim.max_effort,
+                    ),
+                    JointType::Floating if offset >= 3 => KinodynamicLimits::new(
+                        JointLimit::new(-1.0 - 1e-6, 1.0 + 1e-6),
+                        base_lim.max_velocity,
+                        base_lim.max_acceleration,
+                        base_lim.max_jerk,
+                        base_lim.max_effort,
+                    ),
                     _ => base_lim,
                 };
                 self.dof_limits.push(coord_lim);
@@ -1169,8 +1165,8 @@ impl MultiRobotModel {
                     }
                 }
 
-                accumulated_length += joint.origin_transform.translation.vector.norm()
-                    + curr_link.bounding_radius;
+                accumulated_length +=
+                    joint.origin_transform.translation.vector.norm() + curr_link.bounding_radius;
                 cursor = curr_link.parent_link;
             }
         }
@@ -1358,8 +1354,7 @@ impl MultiRobotModel {
                             let v_fwd = v[vi];
                             let omega = v[vi + 1];
                             let (sy, cy) = yaw.sin_cos();
-                            out_q[qi] =
-                                self.dof_limits[qi].position.clamp(q[qi] + v_fwd * cy * dt);
+                            out_q[qi] = self.dof_limits[qi].position.clamp(q[qi] + v_fwd * cy * dt);
                             out_q[qi + 1] = self.dof_limits[qi + 1]
                                 .position
                                 .clamp(q[qi + 1] + v_fwd * sy * dt);
@@ -1377,8 +1372,7 @@ impl MultiRobotModel {
                             };
                             let omega = v[vi + 1].clamp(-max_omega, max_omega);
                             let (sy, cy) = yaw.sin_cos();
-                            out_q[qi] =
-                                self.dof_limits[qi].position.clamp(q[qi] + v_fwd * cy * dt);
+                            out_q[qi] = self.dof_limits[qi].position.clamp(q[qi] + v_fwd * cy * dt);
                             out_q[qi + 1] = self.dof_limits[qi + 1]
                                 .position
                                 .clamp(q[qi + 1] + v_fwd * sy * dt);
@@ -1513,12 +1507,8 @@ impl MultiRobotModel {
                     } else {
                         Quaternion::new(1.0, 0.0, 0.0, 0.0)
                     };
-                    let qdot_quat = Quaternion::new(
-                        qdot[qi + 6],
-                        qdot[qi + 3],
-                        qdot[qi + 4],
-                        qdot[qi + 5],
-                    );
+                    let qdot_quat =
+                        Quaternion::new(qdot[qi + 6], qdot[qi + 3], qdot[qi + 4], qdot[qi + 5]);
                     let omega = (qdot_quat * q_inv) * 2.0;
                     out_v[vi + 3] = omega.i;
                     out_v[vi + 4] = omega.j;
@@ -1644,8 +1634,7 @@ impl Robot {
 
     /// Creates a `Robot` backed by an articulated [`MultiRobotModel`].
     pub fn from_model(model: Arc<MultiRobotModel>) -> Self {
-        let joint_limits: Vec<JointLimit> =
-            model.dof_limits().iter().map(|l| l.position).collect();
+        let joint_limits: Vec<JointLimit> = model.dof_limits().iter().map(|l| l.position).collect();
         let configuration = model.neutral_configuration();
         Self {
             joint_limits,

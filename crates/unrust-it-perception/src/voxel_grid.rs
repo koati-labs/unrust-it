@@ -277,7 +277,10 @@ impl DynamicVoxelGrid {
     ) {
         let ts = self.relative_time_f32(timestamp_s);
         let horizon = self.config.radar_horizon_s.max(0.0);
-        let radius = self.config.radar_capsule_radius_m.max(0.5 * self.config.voxel_size);
+        let radius = self
+            .config
+            .radar_capsule_radius_m
+            .max(0.5 * self.config.voxel_size);
         let r_sq = radius * radius;
         let hit_delta = self.config.log_odds_hit;
         let max_lo = self.config.log_odds_max;
@@ -320,8 +323,7 @@ impl DynamicVoxelGrid {
                     let cy = self.config.origin[1] + (iy as f32 + 0.5) * self.config.voxel_size;
                     let row_off = z_off + iy * nx;
                     for ix in min_i[0]..=max_i[0] {
-                        let cx =
-                            self.config.origin[0] + (ix as f32 + 0.5) * self.config.voxel_size;
+                        let cx = self.config.origin[0] + (ix as f32 + 0.5) * self.config.voxel_size;
                         let ap = [cx - p0[0], cy - p0[1], cz - p0[2]];
                         let t = if ab_len_sq > 1e-10 {
                             ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab_len_sq)
@@ -525,7 +527,8 @@ impl DynamicVoxelGrid {
             .enumerate()
             .for_each(|(iz, dst_slice)| {
                 for iy in 0..ny {
-                    let src_row = &y_major[iy * cols_per_y + iz * nx..iy * cols_per_y + (iz + 1) * nx];
+                    let src_row =
+                        &y_major[iy * cols_per_y + iz * nx..iy * cols_per_y + (iz + 1) * nx];
                     dst_slice[iy * nx..(iy + 1) * nx].copy_from_slice(src_row);
                 }
             });
@@ -716,7 +719,8 @@ impl DynamicVoxelGrid {
             {
                 break;
             }
-            let idx = ((iz as usize) * (ny as usize) + (iy as usize)) * (nx as usize) + (ix as usize);
+            let idx =
+                ((iz as usize) * (ny as usize) + (iy as usize)) * (nx as usize) + (ix as usize);
             if self.ray_stamp[idx] != stamp {
                 self.ray_stamp[idx] = stamp;
                 self.log_odds[idx] = self.log_odds[idx].saturating_add(miss_delta).max(min_lo);

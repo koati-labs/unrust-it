@@ -99,8 +99,7 @@ impl RoiClusterScratch {
 
     #[inline]
     fn hash_cell(cell: [i32; 3], mask: usize) -> usize {
-        let h = (cell[0] as u64)
-            .wrapping_mul(73_856_093)
+        let h = (cell[0] as u64).wrapping_mul(73_856_093)
             ^ (cell[1] as u64).wrapping_mul(19_349_663)
             ^ (cell[2] as u64).wrapping_mul(83_492_791);
         (h as usize) & mask
@@ -438,6 +437,20 @@ impl CvEkfTrack {
 
         self.state = f * self.state;
         self.cov = f * self.cov * f.transpose() + q;
+        self.symmetrize_cov();
+    }
+
+    /// Re-imposes exact covariance symmetry `P = (P + P^T) / 2` to cancel floating-point drift
+    /// accumulated over long-running predict/update cycles (M-3).
+    #[inline]
+    fn symmetrize_cov(&mut self) {
+        for r in 0..6 {
+            for c in (r + 1)..6 {
+                let avg = 0.5 * (self.cov[(r, c)] + self.cov[(c, r)]);
+                self.cov[(r, c)] = avg;
+                self.cov[(c, r)] = avg;
+            }
+        }
     }
 
     /// 3D Cartesian position measurement update ($H = [I_3 \; 0_{3\times 3}]$) using Joseph-form
@@ -469,6 +482,7 @@ impl CvEkfTrack {
         }
         let k_r_kt = k * (Matrix3::identity() * r_var) * k.transpose();
         self.cov = i_kh * self.cov * i_kh.transpose() + k_r_kt;
+        self.symmetrize_cov();
     }
 
     /// Scalar mmWave Radar radial Doppler update: $z = \hat{\mathbf{u}}_w^T \mathbf{v}$.
@@ -478,9 +492,7 @@ impl CvEkfTrack {
         radial_velocity_world_mps: f64,
         meas_doppler_std: f64,
     ) {
-        if !radial_velocity_world_mps.is_finite()
-            || !unit_ray_world.iter().all(|v| v.is_finite())
-        {
+        if !radial_velocity_world_mps.is_finite() || !unit_ray_world.iter().all(|v| v.is_finite()) {
             return;
         }
         let norm_sq = unit_ray_world[0] * unit_ray_world[0]
@@ -519,6 +531,7 @@ impl CvEkfTrack {
         self.state += k * innov;
         let i_kh = SMatrix::<f64, 6, 6>::identity() - k * h;
         self.cov = i_kh * self.cov * i_kh.transpose() + (k * k.transpose()) * r_var;
+        self.symmetrize_cov();
     }
 }
 
@@ -864,5 +877,26 @@ mod tests {
         ekf_single.update(&[], &dets[..1], 0.03);
         assert!((vx_after_10 - ekf_single.tracks[0].velocity()[0]).abs() < 1e-12);
         assert!((p_vx_after_10 - ekf_single.tracks[0].cov[(3, 3)]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ekf_covariance_stays_symmetric_psd_over_long_horizon() {
+        let cfg = CvEkfConfig::default();
+        let mut track = CvEkfTrack::new(0, [0.0; 3], [0.0; 3], 0.1, 0.0, &cfg);
+        for i in 0..20_000 {
+            let t = i as f64 * 1e-3;
+            track.predict(1e-3, 2.0);
+            track.update_position([0.3 * t.sin(), 0.2 * t.cos(), 0.1 * t], 1e-4);
+            if i % 3 == 0 {
+                track.update_doppler([0.6, 0.8, 0.0], 0.1, 0.05);
+            }
+        }
+        for r in 0..6 {
+            assert!(track.cov[(r, r)] > 0.0 && track.cov[(r, r)].is_finite());
+            for c in 0..6 {
+                assert_eq!(track.cov[(r, c)], track.cov[(c, r)]);
+            }
+        }
+        assert!(track.cov.cholesky().is_some(), "covariance must remain positive definite");
     }
 }

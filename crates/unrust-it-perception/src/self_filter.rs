@@ -5,8 +5,10 @@ use crate::calibration::MountedSensor;
 use crate::error::PerceptionError;
 use crate::observation::{DepthF32, DepthU16};
 use nalgebra::{Isometry3, Point3};
-use unrust_it::{CollisionEnvironment, JointType, LinkId, MultiRobotModel, RobotError, TransformBuffer};
-use wide::{CmpGe, CmpLe, f32x8};
+use unrust_it::{
+    CollisionEnvironment, JointType, LinkId, MultiRobotModel, RobotError, TransformBuffer,
+};
+use wide::{f32x8, CmpGe, CmpLe};
 
 /// Per-point classification emitted by [`RobotSelfFilter`].
 #[repr(u8)]
@@ -206,9 +208,9 @@ impl RobotSelfFilter {
         };
 
         let link_pad = |lid: LinkId| -> f32 {
-            let extra_reach = env
-                .link_geometry(lid)
-                .map_or(0.0, |g| (g.max_extent_from_origin() - model.link(lid).bounding_radius).max(0.0));
+            let extra_reach = env.link_geometry(lid).map_or(0.0, |g| {
+                (g.max_extent_from_origin() - model.link(lid).bounding_radius).max(0.0)
+            });
             let mut motion_disp = 0.0_f64;
             for (v_idx, &dq_v) in dq.iter().enumerate() {
                 if !model.is_v_ancestor_of_link(lid, v_idx) {
@@ -401,7 +403,9 @@ impl RobotSelfFilter {
                     let aby = f32x8::splat(self.cap_aby[c]);
                     let abz = f32x8::splat(self.cap_abz[c]);
                     let dot = dax * abx + day * aby + daz * abz;
-                    let t = (dot * f32x8::splat(self.cap_inv_ab_len_sq[c])).max(zero).min(one);
+                    let t = (dot * f32x8::splat(self.cap_inv_ab_len_sq[c]))
+                        .max(zero)
+                        .min(one);
                     let dx = dax - abx * t;
                     let dy = day - aby * t;
                     let dz = daz - abz * t;
@@ -623,7 +627,10 @@ impl RobotSelfFilter {
 
     /// Convenience helper for projecting a single sensor-frame point through `sensor_world_pose`.
     #[inline]
-    pub fn transform_point_world(sensor_world_pose: &Isometry3<f64>, p_sensor: [f32; 3]) -> [f32; 3] {
+    pub fn transform_point_world(
+        sensor_world_pose: &Isometry3<f64>,
+        p_sensor: [f32; 3],
+    ) -> [f32; 3] {
         let pw = sensor_world_pose.transform_point(&Point3::new(
             p_sensor[0] as f64,
             p_sensor[1] as f64,
@@ -659,9 +666,7 @@ fn isometry_to_f32_affine(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calibration::{
-        CalibrationBundle, SensorCalibration, SensorMount, SensorPoseSpec,
-    };
+    use crate::calibration::{CalibrationBundle, SensorCalibration, SensorMount, SensorPoseSpec};
     use crate::intrinsics::{CameraIntrinsics, CameraModel, SensorIntrinsics};
 
     #[test]
@@ -690,7 +695,9 @@ mod tests {
             extrinsics: SensorPoseSpec::IDENTITY,
             intrinsics: SensorIntrinsics::Camera(cam),
         });
-        let rig = bundle.mount_into_model_with_camera_stride(&mut model, 3).unwrap();
+        let rig = bundle
+            .mount_into_model_with_camera_stride(&mut model, 3)
+            .unwrap();
         let sensor = rig.sensor("cam0").unwrap();
         let lut = sensor.ray_lut.as_ref().unwrap();
         assert_eq!(lut.width, 214);

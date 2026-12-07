@@ -22,8 +22,8 @@ use unrust_it::pipeline::{
 use unrust_it::planner::{
     ApproachTarget, CoarsePlannerMode, TwoStageApproachPlanner, TwoStagePlanConfig,
 };
-use unrust_it::trajectory::{CubicSplinePath, JerkLimitedTrajectory};
 use unrust_it::robot::{KinodynamicLimits, LinkId};
+use unrust_it::trajectory::{CubicSplinePath, JerkLimitedTrajectory};
 use unrust_it::{
     AllowedCollisionMatrix, CollisionEnvironment, Configuration, CpuSimdBatchBackend, FrameId,
     GeometryTier, JointLimit, JointType, LinkGeometry, MultiRobotModel, PlanarDrive, RobotId,
@@ -37,7 +37,12 @@ fn attach_6dof_arm(
     mount_pose: Isometry3<f64>,
 ) -> FrameId {
     let joints = [
-        (UnitVector3::new_normalize(Vector3::z()), mount_pose, JointLimit::new(-PI, PI), 0.05),
+        (
+            UnitVector3::new_normalize(Vector3::z()),
+            mount_pose,
+            JointLimit::new(-PI, PI),
+            0.05,
+        ),
         (
             UnitVector3::new_normalize(Vector3::y()),
             Isometry3::translation(0.0, 0.0, 0.12),
@@ -94,9 +99,7 @@ fn attach_6dof_arm(
         .expect("tcp frame")
 }
 
-fn build_planar_mobile_arm(
-    drive: PlanarDrive,
-) -> (MultiRobotModel, CollisionEnvironment, FrameId) {
+fn build_planar_mobile_arm(drive: PlanarDrive) -> (MultiRobotModel, CollisionEnvironment, FrameId) {
     let mut model = MultiRobotModel::new();
     let (chassis_link, _, _) = model
         .add_mobile_base(
@@ -184,7 +187,9 @@ fn diff_drive_split_pipeline_and_orientation_monitor() {
             Some(&hold_traj),
             0.0,
             &q_start,
-            Some(&PipelineGoal::TaskTargets(vec![TaskPose::new(ee_tcp, pose_ok)])),
+            Some(&PipelineGoal::TaskTargets(vec![TaskPose::new(
+                ee_tcp, pose_ok,
+            )])),
         )
         .unwrap();
     assert_eq!(aligned_status, HorizonStatus::GoalReached);
@@ -231,7 +236,10 @@ fn diff_drive_split_pipeline_and_orientation_monitor() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while rt.active_plan_id() < 1 {
-        assert!(Instant::now() < deadline, "timed out waiting for DiffDrive plan");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for DiffDrive plan"
+        );
         rt.tick(0.01).expect("rt tick waiting");
         thread::sleep(Duration::from_millis(1));
     }
@@ -355,7 +363,11 @@ fn priority_weighted_nominal_dls_ik_favors_higher_priority_arm() {
         )
         .unwrap();
     let tcp = model
-        .add_fixed_frame("shared_tcp", link1_frame, Isometry3::translation(0.0, 0.0, 0.4))
+        .add_fixed_frame(
+            "shared_tcp",
+            link1_frame,
+            Isometry3::translation(0.0, 0.0, 0.4),
+        )
         .unwrap();
 
     let mut env = CollisionEnvironment::new();
@@ -502,9 +514,11 @@ fn floating_manifold_and_two_stage_planner_preserve_unit_quaternion() {
         pos_err < 1e-4 && rot_err < 1e-4,
         "residual after projection too large: pos_err={pos_err}, rot_err={rot_err}"
     );
-    let q_norm =
-        (q_pert[3] * q_pert[3] + q_pert[4] * q_pert[4] + q_pert[5] * q_pert[5] + q_pert[6] * q_pert[6])
-            .sqrt();
+    let q_norm = (q_pert[3] * q_pert[3]
+        + q_pert[4] * q_pert[4]
+        + q_pert[5] * q_pert[5]
+        + q_pert[6] * q_pert[6])
+        .sqrt();
     assert!((q_norm - 1.0).abs() < 1e-9);
 
     // 2. Verify TwoStageApproachPlanner on Floating (nq=13, nv=12) preserves unit quaternion.
@@ -597,8 +611,7 @@ fn so2_shortest_arc_wrapping_in_spline_and_jerk_limited() {
         Configuration::new(vec![3.0]),
         Configuration::new(vec![-3.0]),
     ];
-    let spline =
-        CubicSplinePath::from_waypoints_on_model(&model, &wps).expect("continuous spline");
+    let spline = CubicSplinePath::from_waypoints_on_model(&model, &wps).expect("continuous spline");
     let mut q_mid = [0.0];
     let mut dq_mid = [0.0];
     let mut ddq_mid = [0.0];

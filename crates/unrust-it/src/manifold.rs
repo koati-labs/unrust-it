@@ -2,6 +2,7 @@
 //! and task-space orientation/pose constraints.
 
 use crate::kinematics::{KinematicsError, TransformBuffer};
+use crate::linalg::{dls_weighted_solve_into, DlsScratch};
 use crate::robot::{FrameId, MultiRobotModel, RobotError};
 use nalgebra::{DMatrix, DVector, Isometry3, Point3};
 
@@ -55,6 +56,9 @@ pub trait ConstraintManifold: Send + Sync {
         let mut residual = DVector::<f64>::zeros(m);
         let mut j_mat = DMatrix::<f64>::zeros(m, nv);
         let mut q_next = vec![0.0; nq];
+        let mut rhs = vec![0.0; m];
+        let mut dv = DVector::<f64>::zeros(nv);
+        let mut dls = DlsScratch::with_capacity(m);
         let damping_sq = 1e-4;
 
         for _ in 0..max_iterations {
@@ -67,15 +71,13 @@ pub trait ConstraintManifold: Send + Sync {
             self.jacobian(model, buf, &mut j_mat)?;
 
             // Solve (J_F * J_F^T + lambda^2 * I) * y = -F(q), dv = J_F^T * y
-            let mut gram = &j_mat * j_mat.transpose();
-            for r in 0..m {
-                gram[(r, r)] += damping_sq;
+            for (dst, &r) in rhs.iter_mut().zip(residual.iter()) {
+                *dst = -r;
             }
-            let Some(chol) = gram.cholesky() else {
+            if !dls_weighted_solve_into(&j_mat, &rhs, damping_sq, None, &mut dls, dv.as_mut_slice())
+            {
                 return Err(KinematicsError::TargetUnreachable);
-            };
-            let y = chol.solve(&(-&residual));
-            let mut dv = j_mat.transpose() * y;
+            }
 
             let max_step = 0.35;
             let dv_inf = dv.amax();

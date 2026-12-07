@@ -86,7 +86,11 @@ impl JointStateHistory {
         if q.len() != self.nq || dq.len() != self.nv {
             return Err(PerceptionError::Robot(RobotError::WrongDof {
                 expected: if q.len() != self.nq { self.nq } else { self.nv },
-                actual: if q.len() != self.nq { q.len() } else { dq.len() },
+                actual: if q.len() != self.nq {
+                    q.len()
+                } else {
+                    dq.len()
+                },
             }));
         }
         let slot = &mut self.slots[self.head];
@@ -270,7 +274,8 @@ pub fn deskew_lidar_scan_into(
 
     // Eye-to-Hand (or static sweep without per-point offsets): single FK evaluation for entire scan.
     if !sensor.is_eye_in_hand || scan.point_time_offsets_s.is_empty() {
-        if history.interpolate_on_model_into(model, base_t, &mut scratch.q_tmp, &mut scratch.dq_tmp) {
+        if history.interpolate_on_model_into(model, base_t, &mut scratch.q_tmp, &mut scratch.dq_tmp)
+        {
             model.forward_kinematics(&scratch.q_tmp, &mut scratch.tf_buf)?;
         } else {
             model.forward_kinematics(&scratch.neutral_q, &mut scratch.tf_buf)?;
@@ -308,7 +313,12 @@ pub fn deskew_lidar_scan_into(
         }
         let t_pt = base_t + (scan.point_time_offsets_s[i] as f64);
         if (t_pt - last_eval_t).abs() > 1e-6 || !last_eval_t.is_finite() {
-            if history.interpolate_on_model_into(model, t_pt, &mut scratch.q_tmp, &mut scratch.dq_tmp) {
+            if history.interpolate_on_model_into(
+                model,
+                t_pt,
+                &mut scratch.q_tmp,
+                &mut scratch.dq_tmp,
+            ) {
                 model.forward_kinematics(&scratch.q_tmp, &mut scratch.tf_buf)?;
                 pose = sensor.world_pose(&scratch.tf_buf);
             } else if !last_eval_t.is_finite() {
@@ -371,7 +381,11 @@ pub fn compensate_radar_frame_into(
         Vector3::zeros()
     };
 
-    for (dst, det) in out_detections.iter_mut().take(n).zip(frame.detections.iter()) {
+    for (dst, det) in out_detections
+        .iter_mut()
+        .take(n)
+        .zip(frame.detections.iter())
+    {
         let ps = Point3::new(
             det.position_sensor[0] as f64,
             det.position_sensor[1] as f64,
@@ -400,9 +414,7 @@ pub fn compensate_radar_frame_into(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calibration::{
-        CalibrationBundle, SensorCalibration, SensorMount, SensorPoseSpec,
-    };
+    use crate::calibration::{CalibrationBundle, SensorCalibration, SensorMount, SensorPoseSpec};
     use crate::intrinsics::{LidarIntrinsics, SensorIntrinsics};
     use nalgebra::{Isometry3, UnitVector3};
     use unrust_it::{JointLimit, RobotId};
@@ -416,7 +428,12 @@ mod tests {
                 RobotId(0),
                 "arm",
                 Isometry3::identity(),
-                &[(UnitVector3::new_normalize(Vector3::z()), Vector3::new(0.0, 0.0, 0.2), lim, 0.04)],
+                &[(
+                    UnitVector3::new_normalize(Vector3::z()),
+                    Vector3::new(0.0, 0.0, 0.2),
+                    lim,
+                    0.04,
+                )],
                 Isometry3::identity(),
             )
             .unwrap();
@@ -467,7 +484,11 @@ mod tests {
         .unwrap();
         assert_eq!(ov[0], 1);
         assert!((ox[0] - 1.7).abs() < 1e-4, "expected 1.7, got {}", ox[0]);
-        assert!((oy[0] - (-0.25)).abs() < 1e-4, "expected -0.25, got {}", oy[0]);
+        assert!(
+            (oy[0] - (-0.25)).abs() < 1e-4,
+            "expected -0.25, got {}",
+            oy[0]
+        );
         assert!((oz[0] - 2.0).abs() < 1e-4, "expected 2.0, got {}", oz[0]);
     }
 }

@@ -192,8 +192,11 @@ fn hot_paths_execute_with_zero_heap_allocations() {
     let p_l = *tb.frame_pose(left.end_effectors[0]);
     let p_r = *tb.frame_pose(right.end_effectors[0]);
     let rel_ab = p_l.inverse() * p_r;
-    let closed_chain =
-        ClosedChainGraspConstraint::new_rigid(left.end_effectors[0], right.end_effectors[0], rel_ab);
+    let closed_chain = ClosedChainGraspConstraint::new_rigid(
+        left.end_effectors[0],
+        right.end_effectors[0],
+        rel_ab,
+    );
 
     let cart_targets = [
         ServoTarget::pose(
@@ -232,7 +235,15 @@ fn hot_paths_execute_with_zero_heap_allocations() {
     // Warmup passes
     for _ in 0..2 {
         servo
-            .step(&model, &env, &q_cur, &dq_cur, &cart_targets, None, &mut dq_cmd)
+            .step(
+                &model,
+                &env,
+                &q_cur,
+                &dq_cur,
+                &cart_targets,
+                None,
+                &mut dq_cmd,
+            )
             .unwrap();
         servo
             .step(
@@ -263,26 +274,37 @@ fn hot_paths_execute_with_zero_heap_allocations() {
     assert_zero_allocs("ReactiveServoController::step (Cartesian)", || {
         for _ in 0..100 {
             servo
-                .step(&model, &env, &q_cur, &dq_cur, &cart_targets, None, &mut dq_cmd)
-                .unwrap();
-        }
-    });
-
-    assert_zero_allocs("ReactiveServoController::step (JointReference + ClosedChain)", || {
-        for _ in 0..50 {
-            servo
                 .step(
                     &model,
                     &env,
                     &q_cur,
                     &dq_cur,
-                    &jref_targets,
-                    Some(&closed_chain),
+                    &cart_targets,
+                    None,
                     &mut dq_cmd,
                 )
                 .unwrap();
         }
     });
+
+    assert_zero_allocs(
+        "ReactiveServoController::step (JointReference + ClosedChain)",
+        || {
+            for _ in 0..50 {
+                servo
+                    .step(
+                        &model,
+                        &env,
+                        &q_cur,
+                        &dq_cur,
+                        &jref_targets,
+                        Some(&closed_chain),
+                        &mut dq_cmd,
+                    )
+                    .unwrap();
+            }
+        },
+    );
 
     assert_zero_allocs("ReactiveServoController::step_joint_reference", || {
         for _ in 0..100 {
@@ -305,29 +327,39 @@ fn hot_paths_execute_with_zero_heap_allocations() {
     // Collision query + rule lookups
     let mut ws = env.create_workspace(&model);
     let mut witnesses = Vec::with_capacity(64);
-    env.query_signed_distances(&model, &q_cur, 0.5, GeometryTier::Convex, &mut ws, &mut witnesses)
-        .unwrap();
+    env.query_signed_distances(
+        &model,
+        &q_cur,
+        0.5,
+        GeometryTier::Convex,
+        &mut ws,
+        &mut witnesses,
+    )
+    .unwrap();
     assert!(!witnesses.is_empty());
 
-    assert_zero_allocs("CollisionEnvironment::query_signed_distances + rules", || {
-        for _ in 0..100 {
-            env.query_signed_distances(
-                &model,
-                &q_cur,
-                0.5,
-                GeometryTier::Convex,
-                &mut ws,
-                &mut witnesses,
-            )
-            .unwrap();
-            let mut sum = 0.0;
-            for w in &witnesses {
-                sum += env.effective_pair_margin(&w.pair, 0.04);
-                sum += env.effective_pair_activation(&w.pair, 0.25);
+    assert_zero_allocs(
+        "CollisionEnvironment::query_signed_distances + rules",
+        || {
+            for _ in 0..100 {
+                env.query_signed_distances(
+                    &model,
+                    &q_cur,
+                    0.5,
+                    GeometryTier::Convex,
+                    &mut ws,
+                    &mut witnesses,
+                )
+                .unwrap();
+                let mut sum = 0.0;
+                for w in &witnesses {
+                    sum += env.effective_pair_margin(&w.pair, 0.04);
+                    sum += env.effective_pair_activation(&w.pair, 0.25);
+                }
+                assert!(sum >= 0.0);
             }
-            assert!(sum >= 0.0);
-        }
-    });
+        },
+    );
 
     // Trajectory zero-alloc sampling
     let spline = CubicSplinePath::from_waypoints(&[
@@ -413,7 +445,10 @@ fn split_pipeline_rt_tick_performs_zero_heap_allocations() {
         .expect("set initial goal");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while rt.active_plan_id() < 1 {
-        assert!(std::time::Instant::now() < deadline, "timed out waiting for plan 1");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for plan 1"
+        );
         rt.tick(0.001).expect("warmup tick");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -447,7 +482,9 @@ fn split_pipeline_rt_tick_performs_zero_heap_allocations() {
         acquired_report = Some(rt.tick(0.001).expect("acquire rt tick"));
     });
     assert!(
-        acquired_report.expect("report recorded").acquired_new_packet,
+        acquired_report
+            .expect("report recorded")
+            .acquired_new_packet,
         "expected RT tick to wait-free acquire newly published control packet"
     );
 
@@ -561,17 +598,34 @@ fn nq_nv_payload_and_dense_obstacles_perform_zero_heap_allocs_and_deallocs() {
     let mut witnesses = Vec::with_capacity(256);
 
     // Warm up query_signed_distances once, then verify 0 allocs & 0 deallocs across 72 obstacles
-    env.query_signed_distances(&model, &q, 1.5, GeometryTier::Convex, &mut ws, &mut witnesses)
-        .unwrap();
+    env.query_signed_distances(
+        &model,
+        &q,
+        1.5,
+        GeometryTier::Convex,
+        &mut ws,
+        &mut witnesses,
+    )
+    .unwrap();
     assert!(
         witnesses.len() > 64,
         "expected > 64 witnesses for dense scene, got {}",
         witnesses.len()
     );
-    assert_zero_allocs("query_signed_distances (nq!=nv + payload + 72 obstacles)", || {
-        env.query_signed_distances(&model, &q, 1.5, GeometryTier::Convex, &mut ws, &mut witnesses)
+    assert_zero_allocs(
+        "query_signed_distances (nq!=nv + payload + 72 obstacles)",
+        || {
+            env.query_signed_distances(
+                &model,
+                &q,
+                1.5,
+                GeometryTier::Convex,
+                &mut ws,
+                &mut witnesses,
+            )
             .unwrap();
-    });
+        },
+    );
 
     let mut ctrl = ReactiveServoController::new(
         &model,
@@ -589,10 +643,13 @@ fn nq_nv_payload_and_dense_obstacles_perform_zero_heap_allocs_and_deallocs() {
     )];
     ctrl.step(&model, &env, &q, &dq, &targets, None, &mut dq_cmd)
         .unwrap();
-    assert_zero_allocs("ReactiveServoController::step (nq!=nv + payload + 72 obstacles)", || {
-        ctrl.step(&model, &env, &q, &dq, &targets, None, &mut dq_cmd)
-            .unwrap();
-    });
+    assert_zero_allocs(
+        "ReactiveServoController::step (nq!=nv + payload + 72 obstacles)",
+        || {
+            ctrl.step(&model, &env, &q, &dq, &targets, None, &mut dq_cmd)
+                .unwrap();
+        },
+    );
 
     // Full SplitPipeline RT tick on DiffDrive nq=9, nv=8
     let scene = WorldScene::new(model.clone(), env.clone());

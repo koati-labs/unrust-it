@@ -90,7 +90,9 @@ pub enum IoError {
         id: String,
     },
     /// Joint vector length mismatch for a robot instance.
-    #[error("joint vector length mismatch for robot `{robot_uid}`: expected {expected}, got {got}")]
+    #[error(
+        "joint vector length mismatch for robot `{robot_uid}`: expected {expected}, got {got}"
+    )]
     JointCountMismatch {
         /// Robot UID.
         robot_uid: String,

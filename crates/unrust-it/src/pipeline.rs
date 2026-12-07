@@ -105,7 +105,9 @@ impl<T: Send> TripleBuffer<T> {
     }
 
     /// Allocates a triple buffer calling `init()` once for each of the three slots.
-    pub fn new_with(mut init: impl FnMut() -> T) -> (TripleBufferProducer<T>, TripleBufferConsumer<T>) {
+    pub fn new_with(
+        mut init: impl FnMut() -> T,
+    ) -> (TripleBufferProducer<T>, TripleBufferConsumer<T>) {
         let s0 = init();
         let s1 = init();
         let s2 = init();
@@ -126,10 +128,7 @@ impl<T: Send> TripleBuffer<T> {
                 inner: Arc::clone(&inner),
                 write_idx: 0,
             },
-            TripleBufferConsumer {
-                inner,
-                read_idx: 2,
-            },
+            TripleBufferConsumer { inner, read_idx: 2 },
         )
     }
 }
@@ -528,7 +527,12 @@ impl LookaheadTrajectoryMonitor {
         }
     }
 
-    fn is_goal_reached(&mut self, scene: &WorldScene, current_q: &[f64], goal: &PipelineGoal) -> bool {
+    fn is_goal_reached(
+        &mut self,
+        scene: &WorldScene,
+        current_q: &[f64],
+        goal: &PipelineGoal,
+    ) -> bool {
         let model = scene.model();
         match goal {
             PipelineGoal::JointTarget(q_goal) => {
@@ -748,7 +752,9 @@ impl GlobalPlannerStage for RrtGlobalPlannerStage {
         rrt.seed = if self.deterministic_fixed_seed {
             self.seed
         } else {
-            let s = self.seed.wrapping_add(self.attempt_counter.wrapping_mul(0x9E37_79B9));
+            let s = self
+                .seed
+                .wrapping_add(self.attempt_counter.wrapping_mul(0x9E37_79B9));
             self.attempt_counter = self.attempt_counter.wrapping_add(1);
             s
         };
@@ -756,12 +762,9 @@ impl GlobalPlannerStage for RrtGlobalPlannerStage {
         let target = match goal {
             PipelineGoal::JointTarget(q) => Target::Joint(q.clone()),
             PipelineGoal::TaskTargets(poses) => Target::MultiPose(poses.clone()),
-            PipelineGoal::ApproachTargets(approaches) => Target::MultiPose(
-                approaches
-                    .iter()
-                    .map(|a| a.final_pose.clone())
-                    .collect(),
-            ),
+            PipelineGoal::ApproachTargets(approaches) => {
+                Target::MultiPose(approaches.iter().map(|a| a.final_pose.clone()).collect())
+            }
         };
 
         let robot = Robot::from_model(Arc::new(scene.model().clone()));
@@ -814,9 +817,12 @@ impl GlobalPlannerStage for TwoStageGlobalPlannerStage {
                 rrt.max_iterations = self.config.rrt_max_iterations;
                 let robot = Robot::from_model(Arc::new(scene.model().clone()));
                 let path = match &self.planning_group {
-                    Some(group) => {
-                        rrt.plan_path_for_group(&robot, group, start_q.clone(), Target::Joint(q.clone()))?
-                    }
+                    Some(group) => rrt.plan_path_for_group(
+                        &robot,
+                        group,
+                        start_q.clone(),
+                        Target::Joint(q.clone()),
+                    )?,
                     None => rrt.plan_path(&robot, start_q.clone(), Target::Joint(q.clone()))?,
                 };
                 Ok(path)
@@ -961,11 +967,8 @@ impl TimeParameterizerStage for ToppraParameterizerStage {
             });
         }
 
-        let toppra = ToppraTrajectory::parameterize(
-            spline,
-            &self.scaled_limits,
-            self.grid_points.max(8),
-        )?;
+        let toppra =
+            ToppraTrajectory::parameterize(spline, &self.scaled_limits, self.grid_points.max(8))?;
         Ok(ActiveTrajectory::from_toppra(
             plan_id,
             scene_revision,
@@ -1467,7 +1470,10 @@ where
             self.dq_ref.fill(0.0);
         }
 
-        let manifold_ref = self.manifold.as_deref().map(|m| m as &dyn ConstraintManifold);
+        let manifold_ref = self
+            .manifold
+            .as_deref()
+            .map(|m| m as &dyn ConstraintManifold);
         self.safety_filter.filter(
             self.scene.model(),
             self.scene.env(),
@@ -1966,7 +1972,10 @@ where
                 .qdot_to_velocity(&self.q_ref, &self.qdot_ref, &mut self.dq_ref);
         }
 
-        let manifold_ref = self.manifold.as_deref().map(|m| m as &dyn ConstraintManifold);
+        let manifold_ref = self
+            .manifold
+            .as_deref()
+            .map(|m| m as &dyn ConstraintManifold);
         self.safety_filter.filter(
             &self.model,
             &packet.env,
@@ -2132,8 +2141,7 @@ impl PlannerHandle {
         let Some(ref tx) = self.cmd_tx else {
             return Err(PipelineError::PlannerDisconnected);
         };
-        tx.send(cmd)
-            .map_err(|_| PipelineError::PlannerDisconnected)
+        tx.send(cmd).map_err(|_| PipelineError::PlannerDisconnected)
     }
 
     fn shutdown_inner(&mut self) {

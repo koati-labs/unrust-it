@@ -3,29 +3,37 @@
 //! into [`unrust_it::MultiRobotModel`].
 
 use crate::error::PerceptionError;
-use crate::intrinsics::{CameraIntrinsics, CameraModel, SensorIntrinsics};
+use crate::intrinsics::SensorIntrinsics;
+#[cfg(feature = "io")]
+use crate::intrinsics::{CameraIntrinsics, CameraModel};
 use crate::ray_lut::RayLutF32;
-use nalgebra::{DMatrix, Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{DMatrix, Isometry3, Translation3, UnitQuaternion, Vector3};
+#[cfg(feature = "io")]
+use nalgebra::{Matrix3, Rotation3};
+#[cfg(feature = "io")]
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+#[cfg(feature = "io")]
 use std::path::Path;
 use unrust_it::{FrameId, LinkId, MultiRobotModel, TransformBuffer};
 
 /// Current supported schema version for [`CalibrationBundle`] files.
 pub const CALIBRATION_SCHEMA_VERSION: u32 = 1;
 
+#[cfg(feature = "io")]
 fn default_schema_version() -> u32 {
     CALIBRATION_SCHEMA_VERSION
 }
 
 /// Serializable SE(3) sensor extrinsic pose (`xyz` in meters, `rpy` in radians).
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "io", derive(Serialize, Deserialize))]
 pub struct SensorPoseSpec {
     /// Translation `[x, y, z]` in meters.
-    #[serde(default)]
+    #[cfg_attr(feature = "io", serde(default))]
     pub xyz: [f64; 3],
     /// Intrinsic ZYX / extrinsic XYZ Euler rotation `[roll, pitch, yaw]` in radians.
-    #[serde(default)]
+    #[cfg_attr(feature = "io", serde(default))]
     pub rpy: [f64; 3],
 }
 
@@ -70,13 +78,17 @@ impl SensorPoseSpec {
 }
 
 /// How a calibrated sensor is physically mounted in the workcell.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "io", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "io", serde(tag = "kind", rename_all = "snake_case"))]
 pub enum SensorMount {
     /// World-fixed or fixture-fixed mounting (static relative to `world`).
     EyeToHand {
         /// Optional parent frame name in `MultiRobotModel::frame_graph()` (defaults to `"world"`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(
+            feature = "io",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
         parent_frame: Option<String>,
     },
     /// Moving link-attached mounting (e.g., camera or radar mounted on a robot flange/wrist).
@@ -87,23 +99,24 @@ pub enum SensorMount {
 }
 
 /// Complete calibration record for one physical sensor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "io", derive(Serialize, Deserialize))]
 pub struct SensorCalibration {
     /// Unique stable sensor identifier (e.g. `"wrist_rgbd"`, `"cell_lidar_0"`).
     pub id: String,
     /// Optional human-readable display name (defaults to `id`).
-    #[serde(default)]
+    #[cfg_attr(feature = "io", serde(default))]
     pub label: String,
     /// Coordinate frame name registered in `MultiRobotModel::frame_graph()` (defaults to `"sensor_{id}"`).
-    #[serde(default)]
+    #[cfg_attr(feature = "io", serde(default))]
     pub frame_name: String,
     /// Hardware/pipeline timestamp offset in seconds (`t_true = t_meas + dt_offset_s`).
-    #[serde(default)]
+    #[cfg_attr(feature = "io", serde(default))]
     pub dt_offset_s: f64,
     /// Eye-to-Hand or Eye-in-Hand physical mounting attachment.
     pub mount: SensorMount,
     /// Rigid extrinsic transform `parent_T_sensor`.
-    #[serde(default)]
+    #[cfg_attr(feature = "io", serde(default))]
     pub extrinsics: SensorPoseSpec,
     /// Sensor intrinsic & distortion model.
     pub intrinsics: SensorIntrinsics,
@@ -123,11 +136,11 @@ impl SensorCalibration {
                 self.id
             )));
         }
-        self.extrinsics
-            .validate(&format!("sensor `{}`", self.id))?;
+        self.extrinsics.validate(&format!("sensor `{}`", self.id))?;
         self.intrinsics.validate()
     }
 
+    #[cfg(feature = "io")]
     /// Parses a single camera calibration from an OpenCV `FileStorage` `<opencv_storage>` XML string.
     ///
     /// Supports standard `<image_width>`, `<image_height>`, `<camera_matrix>` (3×3),
@@ -260,18 +273,19 @@ impl SensorCalibration {
 }
 
 /// Multi-sensor calibration bundle supporting TOML, JSON, and OpenCV XML ingestion.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "io", derive(Serialize, Deserialize))]
 pub struct CalibrationBundle {
     /// Bundle schema version (`1`).
-    #[serde(default = "default_schema_version")]
+    #[cfg_attr(feature = "io", serde(default = "default_schema_version"))]
     pub schema_version: u32,
     /// Human-readable bundle identifier.
     pub name: String,
     /// Optional notes describing the calibration run.
-    #[serde(default)]
+    #[cfg_attr(feature = "io", serde(default))]
     pub description: String,
     /// Calibrated sensors belonging to this rig or workcell.
-    #[serde(default)]
+    #[cfg_attr(feature = "io", serde(default))]
     pub sensors: Vec<SensorCalibration>,
 }
 
@@ -309,6 +323,7 @@ impl CalibrationBundle {
         Ok(())
     }
 
+    #[cfg(feature = "io")]
     /// Parses a [`CalibrationBundle`] from TOML.
     pub fn from_toml_str(s: &str) -> Result<Self, PerceptionError> {
         let bundle: Self = toml::from_str(s)?;
@@ -316,12 +331,14 @@ impl CalibrationBundle {
         Ok(bundle)
     }
 
+    #[cfg(feature = "io")]
     /// Serializes this [`CalibrationBundle`] to pretty TOML.
     pub fn to_toml_string(&self) -> Result<String, PerceptionError> {
         self.validate()?;
         Ok(toml::to_string_pretty(self)?)
     }
 
+    #[cfg(feature = "io")]
     /// Parses a [`CalibrationBundle`] from JSON.
     pub fn from_json_str(s: &str) -> Result<Self, PerceptionError> {
         let bundle: Self = serde_json::from_str(s)?;
@@ -329,12 +346,14 @@ impl CalibrationBundle {
         Ok(bundle)
     }
 
+    #[cfg(feature = "io")]
     /// Serializes this [`CalibrationBundle`] to pretty JSON.
     pub fn to_json_string_pretty(&self) -> Result<String, PerceptionError> {
         self.validate()?;
         Ok(serde_json::to_string_pretty(self)?)
     }
 
+    #[cfg(feature = "io")]
     /// Loads a [`CalibrationBundle`] from `.toml` or `.json` (or single-sensor OpenCV `.xml`).
     pub fn load_file(path: impl AsRef<Path>) -> Result<Self, PerceptionError> {
         let path = path.as_ref();
@@ -366,6 +385,7 @@ impl CalibrationBundle {
         }
     }
 
+    #[cfg(feature = "io")]
     /// Saves this [`CalibrationBundle`] to `.toml` or `.json`.
     pub fn save_file(&self, path: impl AsRef<Path>) -> Result<(), PerceptionError> {
         self.validate()?;
@@ -406,13 +426,12 @@ impl CalibrationBundle {
             let (parent_frame_id, parent_link, is_eye_in_hand) = match &s.mount {
                 SensorMount::EyeToHand { parent_frame } => {
                     let fid = match parent_frame {
-                        Some(name) => model
-                            .frame_graph()
-                            .find_by_name(name)
-                            .ok_or_else(|| PerceptionError::UnknownParentFrame {
+                        Some(name) => model.frame_graph().find_by_name(name).ok_or_else(|| {
+                            PerceptionError::UnknownParentFrame {
                                 sensor_id: s.id.clone(),
                                 frame: name.clone(),
-                            })?,
+                            }
+                        })?,
                         None => FrameId::WORLD,
                     };
                     let assoc_link = model
@@ -439,7 +458,8 @@ impl CalibrationBundle {
                 s.frame_name.clone()
             };
             let extrinsics = s.extrinsics.to_isometry();
-            let frame_id = model.add_fixed_frame(frame_name.clone(), parent_frame_id, extrinsics)?;
+            let frame_id =
+                model.add_fixed_frame(frame_name.clone(), parent_frame_id, extrinsics)?;
 
             let ray_lut = match &s.intrinsics {
                 SensorIntrinsics::Camera(cam) => {
@@ -583,6 +603,7 @@ impl MountedSensorRig {
     }
 }
 
+#[cfg(feature = "io")]
 fn find_child<'a, 'input>(
     parent: roxmltree::Node<'a, 'input>,
     tag: &str,
@@ -592,13 +613,12 @@ fn find_child<'a, 'input>(
         .find(|n| n.is_element() && n.tag_name().name() == tag)
 }
 
-fn find_child_text<'a, 'input>(
-    parent: roxmltree::Node<'a, 'input>,
-    tag: &str,
-) -> Option<&'a str> {
+#[cfg(feature = "io")]
+fn find_child_text<'a, 'input>(parent: roxmltree::Node<'a, 'input>, tag: &str) -> Option<&'a str> {
     find_child(parent, tag).and_then(|n| n.text())
 }
 
+#[cfg(feature = "io")]
 fn parse_xml_scalar<T: std::str::FromStr>(
     parent: roxmltree::Node<'_, '_>,
     tag: &str,
@@ -610,6 +630,7 @@ fn parse_xml_scalar<T: std::str::FromStr>(
         .map_err(|_| PerceptionError::OpenCvXml(format!("invalid scalar in `<{tag}>`")))
 }
 
+#[cfg(feature = "io")]
 fn parse_opencv_matrix(
     parent: roxmltree::Node<'_, '_>,
     tag: &str,

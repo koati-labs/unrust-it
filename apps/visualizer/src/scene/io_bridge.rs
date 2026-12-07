@@ -26,8 +26,8 @@ use unrust_it_io::{
     ObstacleRoleSpec, ObstacleSpec as IoObstacleSpec, PairOverrideSpec,
     PlannerConfigSpec as IoPlannerConfigSpec, PoseSpec as IoPoseSpec, ReferenceFrame,
     ResolvedTrajectorySet, RobotResolveInfo, RobotSourceSpec, RobotSpec, RobotTrajectoriesSpec,
-    ShapeSpec, SubframeRole, SubframeSpec, ToolPayloadSpec, TrajectoryFrameSpec,
-    TrajectorySetSpec, TrajectorySpec, WorldSpec,
+    ShapeSpec, SubframeRole, SubframeSpec, ToolPayloadSpec, TrajectoryFrameSpec, TrajectorySetSpec,
+    TrajectorySpec, WorldSpec,
 };
 
 /// Converts an interactive [`WorkcellSpec`] into a serializable [`unrust_it_io::WorldSpec`].
@@ -120,6 +120,10 @@ pub fn workcell_spec_to_world_spec(spec: &WorkcellSpec) -> WorldSpec {
                 touch_links: t.touch_link_names.unwrap_or_default(),
                 local_pose: IoPoseSpec::from_isometry(&local_iso),
                 shape: shape_to_io(&prim_shape),
+                shape_pose: IoPoseSpec::default(),
+                extra_shapes: Vec::new(),
+                touch_link_depth: Some(t.touch_link_depth),
+                preset: None,
             })
         });
 
@@ -137,6 +141,9 @@ pub fn workcell_spec_to_world_spec(spec: &WorkcellSpec) -> WorldSpec {
             base_pose: pose_to_io(&arm.base_pose),
             tcp_offset,
             tool_payload,
+            priority_weight: None,
+            default_tcp_z: Some(arm.default_tcp_z),
+            target: None,
         });
     }
 
@@ -157,6 +164,7 @@ pub fn workcell_spec_to_world_spec(spec: &WorkcellSpec) -> WorldSpec {
             activation_distance: obs.activation_distance,
             pose: pose_to_io(&obs.pose),
             shape: shape_to_io(&obs.shape),
+            motion: None,
         });
     }
 
@@ -198,9 +206,10 @@ pub fn world_spec_to_workcell_spec(world: &WorldSpec) -> WorkcellSpec {
             };
 
             let default_tcp_z = r.tcp_offset.map_or(0.10, |o| o.xyz[2]);
-            let tcp_offset_in_flange = r
-                .tcp_offset
-                .map_or_else(|| PoseSpec::translation(0.0, 0.0, default_tcp_z), |p| pose_from_io(&p));
+            let tcp_offset_in_flange = r.tcp_offset.map_or_else(
+                || PoseSpec::translation(0.0, 0.0, default_tcp_z),
+                |p| pose_from_io(&p),
+            );
 
             let tool = match &r.tool_payload {
                 Some(tp) => {
@@ -215,7 +224,8 @@ pub fn world_spec_to_workcell_spec(world: &WorldSpec) -> WorkcellSpec {
                         safety_margin: tp.safety_margin,
                         activation_distance: tp.activation_distance,
                         touch_link_depth: 2,
-                        touch_link_names: (!tp.touch_links.is_empty()).then(|| tp.touch_links.clone()),
+                        touch_link_names: (!tp.touch_links.is_empty())
+                            .then(|| tp.touch_links.clone()),
                     }))
                 }
                 None => ToolPreset::None,
@@ -258,7 +268,9 @@ pub fn world_spec_to_workcell_spec(world: &WorldSpec) -> WorkcellSpec {
             let (rot_fix, shape) = shape_from_io(&o.shape);
             let pose = PoseSpec::from_isometry(&(o.pose.to_isometry() * rot_fix));
             let role = match o.role {
-                ObstacleRoleSpec::Static | ObstacleRoleSpec::Fixture => ObstacleRole::StaticObstacle,
+                ObstacleRoleSpec::Static | ObstacleRoleSpec::Fixture => {
+                    ObstacleRole::StaticObstacle
+                }
                 ObstacleRoleSpec::Workpiece => ObstacleRole::Workpiece,
                 ObstacleRoleSpec::Pedestal => ObstacleRole::Pedestal,
             };
@@ -586,7 +598,11 @@ pub fn evaluate_imported_trajectory_set(
         let mut qs = vec![arm_init.clone()];
         let mut prev_t = 0.0_f64;
         let mut prev_pos: Option<Vector3<f64>> = {
-            if workcell.model.forward_kinematics(&q_cur_full, &mut tf_buf).is_ok() {
+            if workcell
+                .model
+                .forward_kinematics(&q_cur_full, &mut tf_buf)
+                .is_ok()
+            {
                 Some(tf_buf.frame_pose(arm.tcp_frame).translation.vector)
             } else {
                 None
@@ -629,7 +645,11 @@ pub fn evaluate_imported_trajectory_set(
                 clamp_full_q(&mut q_cur_full);
             }
 
-            if workcell.model.forward_kinematics(&q_cur_full, &mut tf_buf).is_ok() {
+            if workcell
+                .model
+                .forward_kinematics(&q_cur_full, &mut tf_buf)
+                .is_ok()
+            {
                 let actual = tf_buf.frame_pose(wp.tcp_frame_id);
                 let dp = (wp.world_pose.translation.vector - actual.translation.vector).norm();
                 let dr = (wp.world_pose.rotation * actual.rotation.inverse()).angle();
@@ -648,7 +668,13 @@ pub fn evaluate_imported_trajectory_set(
             prev_t += dt_seg;
             prev_pos = Some(wp.world_pose.translation.vector);
             times.push(prev_t);
-            qs.push(arm.handle.q_indices.iter().map(|&d| q_cur_full[d]).collect());
+            qs.push(
+                arm.handle
+                    .q_indices
+                    .iter()
+                    .map(|&d| q_cur_full[d])
+                    .collect(),
+            );
         }
 
         max_duration = max_duration.max(prev_t);
@@ -818,6 +844,7 @@ fn pose_to_io(p: &PoseSpec) -> IoPoseSpec {
     IoPoseSpec {
         xyz: p.xyz,
         rpy: p.rpy,
+        quat_xyzw: None,
     }
 }
 
@@ -851,10 +878,13 @@ fn shape_to_io(s: &ShapePrimitiveSpec) -> ShapeSpec {
 
 fn shape_from_io(s: &ShapeSpec) -> (Isometry3<f64>, ShapePrimitiveSpec) {
     match *s {
-        ShapeSpec::Sphere { radius } => (Isometry3::identity(), ShapePrimitiveSpec::Sphere { radius }),
-        ShapeSpec::Box { half_extents } => {
-            (Isometry3::identity(), ShapePrimitiveSpec::Cuboid { half_extents })
+        ShapeSpec::Sphere { radius } => {
+            (Isometry3::identity(), ShapePrimitiveSpec::Sphere { radius })
         }
+        ShapeSpec::Box { half_extents } => (
+            Isometry3::identity(),
+            ShapePrimitiveSpec::Cuboid { half_extents },
+        ),
         ShapeSpec::Cylinder {
             radius,
             half_height,
@@ -882,7 +912,8 @@ fn shape_from_io(s: &ShapeSpec) -> (Isometry3<f64>, ShapePrimitiveSpec) {
             let mid = 0.5 * (va + vb);
             let len = delta.norm();
             let rot = if len > 1e-9 {
-                UnitQuaternion::rotation_between(&Vector3::z(), &delta).unwrap_or_else(UnitQuaternion::identity)
+                UnitQuaternion::rotation_between(&Vector3::z(), &delta)
+                    .unwrap_or_else(UnitQuaternion::identity)
             } else {
                 UnitQuaternion::identity()
             };
@@ -939,15 +970,20 @@ mod tests {
         let spec = preset_workcell(PresetId::DualArmMppiEsdf);
         let workcell = spec.compile(1).expect("compile dual-arm preset");
 
-        let sample = sample_trajectory_set_for_workcell(&spec, &workcell, workcell.q_start.as_slice());
+        let sample =
+            sample_trajectory_set_for_workcell(&spec, &workcell, workcell.q_start.as_slice());
         let toml_str = sample
             .to_toml_string()
             .expect("serialize sample trajectory set to TOML");
         let reparsed = TrajectorySetSpec::from_toml_str(&toml_str).expect("reparse TOML");
 
-        let resolved =
-            resolve_trajectory_set_for_workcell(&reparsed, &spec, &workcell, workcell.q_start.as_slice())
-                .expect("resolve sample trajectories");
+        let resolved = resolve_trajectory_set_for_workcell(
+            &reparsed,
+            &spec,
+            &workcell,
+            workcell.q_start.as_slice(),
+        )
+        .expect("resolve sample trajectories");
 
         let traj_raw = evaluate_imported_trajectory_set(
             &spec,

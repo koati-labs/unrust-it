@@ -133,21 +133,15 @@ fn worker_loop(
 ) {
     let mut gpu_cache = GpuPlannerCache::default();
     while let Ok(mut cmd) = cmd_rx.recv() {
-        // Coalesce burst slider/control edits by keeping ONLY the newest queued command
+        // Coalesce burst slider/control edits, preserving pending recompiles (H-10).
         while let Ok(newer) = cmd_rx.try_recv() {
-            let prev_gen = match &cmd {
-                WorkerCommand::CompileAndPlan { gen, .. } | WorkerCommand::ReplanOnly { gen, .. } => {
-                    Some(*gen)
-                }
-                WorkerCommand::Shutdown => None,
-            };
             if matches!(cmd, WorkerCommand::Shutdown) {
                 return;
             }
-            if let Some(g) = prev_gen {
+            if let Some(g) = command_gen(&cmd) {
                 emit(&event_tx, &wakeup, WorkerEvent::Cancelled { gen: g });
             }
-            cmd = newer;
+            cmd = coalesce_commands(cmd, newer);
         }
 
         match cmd {
@@ -229,6 +223,44 @@ fn worker_loop(
     }
 }
 
+fn command_gen(cmd: &WorkerCommand) -> Option<u64> {
+    match cmd {
+        WorkerCommand::CompileAndPlan { gen, .. } | WorkerCommand::ReplanOnly { gen, .. } => {
+            Some(*gen)
+        }
+        WorkerCommand::Shutdown => None,
+    }
+}
+
+/// Merges a superseded queued command with a newer one.
+///
+/// A newer `ReplanOnly` carries an `Arc<BuiltWorkcell>` captured *before* the pending
+/// `CompileAndPlan` was executed, so naively keeping only the newest command would plan
+/// against a stale workcell and silently drop the recompile. In that case the merged
+/// command is promoted to `CompileAndPlan` with the newer generation and spec.
+fn coalesce_commands(older: WorkerCommand, newer: WorkerCommand) -> WorkerCommand {
+    match (older, newer) {
+        (WorkerCommand::Shutdown, _) | (_, WorkerCommand::Shutdown) => WorkerCommand::Shutdown,
+        (
+            WorkerCommand::CompileAndPlan { dirty: old_dirty, .. },
+            WorkerCommand::ReplanOnly { gen, spec, .. },
+        ) => WorkerCommand::CompileAndPlan {
+            gen,
+            spec,
+            dirty: old_dirty,
+        },
+        (
+            WorkerCommand::CompileAndPlan { dirty: old_dirty, .. },
+            WorkerCommand::CompileAndPlan { gen, spec, dirty },
+        ) => WorkerCommand::CompileAndPlan {
+            gen,
+            spec,
+            dirty: old_dirty.union(dirty),
+        },
+        (WorkerCommand::ReplanOnly { .. }, newer) => newer,
+    }
+}
+
 fn run_plan_and_emit(
     gen: u64,
     workcell: &Arc<BuiltWorkcell>,
@@ -282,6 +314,52 @@ mod tests {
     use crate::scene::{preset_workcell, PresetId};
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    #[test]
+    fn coalescing_preserves_pending_compile_over_stale_replan() {
+        let spec = Box::new(preset_workcell(PresetId::DualArmRrtToppra));
+        let stale = Arc::new(spec.compile(0).expect("preset compiles"));
+        let merged = coalesce_commands(
+            WorkerCommand::CompileAndPlan {
+                gen: 1,
+                spec: spec.clone(),
+                dirty: DirtyFlags::TOPO,
+            },
+            WorkerCommand::ReplanOnly {
+                gen: 2,
+                workcell: stale,
+                spec: spec.clone(),
+            },
+        );
+        match merged {
+            WorkerCommand::CompileAndPlan { gen, dirty, .. } => {
+                assert_eq!(gen, 2);
+                assert!(dirty.contains(DirtyFlags::TOPO));
+            }
+            _ => panic!("pending CompileAndPlan must not be downgraded to ReplanOnly"),
+        }
+
+        let merged = coalesce_commands(
+            WorkerCommand::CompileAndPlan {
+                gen: 3,
+                spec: spec.clone(),
+                dirty: DirtyFlags::OBSTACLES,
+            },
+            WorkerCommand::CompileAndPlan {
+                gen: 4,
+                spec,
+                dirty: DirtyFlags::POSE,
+            },
+        );
+        match merged {
+            WorkerCommand::CompileAndPlan { gen, dirty, .. } => {
+                assert_eq!(gen, 4);
+                assert!(dirty.contains(DirtyFlags::OBSTACLES));
+                assert!(dirty.contains(DirtyFlags::POSE));
+            }
+            _ => panic!("expected CompileAndPlan"),
+        }
+    }
 
     #[test]
     fn worker_compiles_coalesces_stale_gens_and_plans() {

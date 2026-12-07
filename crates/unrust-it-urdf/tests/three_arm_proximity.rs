@@ -31,9 +31,8 @@ fn pose_from_z_approach(tip: Vector3<f64>, z_axis: Vector3<f64>) -> Isometry3<f6
     let x = ref_up.cross(&z).normalize();
     let y = z.cross(&x).normalize();
     let rot_mat = nalgebra::Matrix3::from_columns(&[x, y, z]);
-    let rot = UnitQuaternion::from_rotation_matrix(&nalgebra::Rotation3::from_matrix_unchecked(
-        rot_mat,
-    ));
+    let rot =
+        UnitQuaternion::from_rotation_matrix(&nalgebra::Rotation3::from_matrix_unchecked(rot_mat));
     Isometry3::from_parts(Translation3::from(tip), rot)
 }
 
@@ -488,10 +487,26 @@ fn three_arm_symmetric_crossing_deadlock_free_cbf() {
     let mut ik = BatchIkSolver::new(48);
     ik.max_iterations = 120;
     let q_start = ik
-        .solve_collision_free(&CpuSimdBatchBackend, model, &flat, env, None, &q_seed, &start_poses)
+        .solve_collision_free(
+            &CpuSimdBatchBackend,
+            model,
+            &flat,
+            env,
+            None,
+            &q_seed,
+            &start_poses,
+        )
         .expect("start ring poses should have collision-free IK");
     let _q_goal_check = ik
-        .solve_collision_free(&CpuSimdBatchBackend, model, &flat, env, None, &q_seed, &goal_poses)
+        .solve_collision_free(
+            &CpuSimdBatchBackend,
+            model,
+            &flat,
+            env,
+            None,
+            &q_seed,
+            &goal_poses,
+        )
         .expect("goal crossing poses should be feasible and collision-free");
 
     let cfg = ReactiveServoConfig {
@@ -524,7 +539,15 @@ fn three_arm_symmetric_crossing_deadlock_free_cbf() {
 
     for step in 0..500 {
         servo
-            .step(model, env, &q_curr, &qd_curr, &servo_targets, None, &mut dq_cmd)
+            .step(
+                model,
+                env,
+                &q_curr,
+                &qd_curr,
+                &servo_targets,
+                None,
+                &mut dq_cmd,
+            )
             .unwrap();
         for k in 0..18 {
             q_curr[k] = model.dof_limits()[k]
@@ -537,8 +560,15 @@ fn three_arm_symmetric_crossing_deadlock_free_cbf() {
             .unwrap()
         {
             let mut wits = Vec::new();
-            env.query_signed_distances(model, &q_curr, 0.2, GeometryTier::Convex, &mut ws, &mut wits)
-                .unwrap();
+            env.query_signed_distances(
+                model,
+                &q_curr,
+                0.2,
+                GeometryTier::Convex,
+                &mut ws,
+                &mut wits,
+            )
+            .unwrap();
             wits.sort_by(|a, b| {
                 let da = a.signed_distance - env.effective_pair_margin(&a.pair, 0.0);
                 let db = b.signed_distance - env.effective_pair_margin(&b.pair, 0.0);

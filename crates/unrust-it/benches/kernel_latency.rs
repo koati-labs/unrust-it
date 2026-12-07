@@ -18,12 +18,42 @@ fn build_dual_6dof_cell() -> (MultiRobotModel, CollisionEnvironment, unrust_it::
     let mut model = MultiRobotModel::new();
     let lim = JointLimit::new(-PI, PI);
     let segs = [
-        (UnitVector3::new_normalize(Vector3::z()), Vector3::new(0.0, 0.0, 0.12), lim, 0.05),
-        (UnitVector3::new_normalize(Vector3::y()), Vector3::new(0.0, 0.0, 0.14), lim, 0.045),
-        (UnitVector3::new_normalize(Vector3::y()), Vector3::new(0.0, 0.0, 0.36), lim, 0.04),
-        (UnitVector3::new_normalize(Vector3::z()), Vector3::new(0.0, 0.0, 0.30), lim, 0.035),
-        (UnitVector3::new_normalize(Vector3::y()), Vector3::new(0.0, 0.0, 0.10), lim, 0.03),
-        (UnitVector3::new_normalize(Vector3::z()), Vector3::new(0.0, 0.0, 0.10), lim, 0.025),
+        (
+            UnitVector3::new_normalize(Vector3::z()),
+            Vector3::new(0.0, 0.0, 0.12),
+            lim,
+            0.05,
+        ),
+        (
+            UnitVector3::new_normalize(Vector3::y()),
+            Vector3::new(0.0, 0.0, 0.14),
+            lim,
+            0.045,
+        ),
+        (
+            UnitVector3::new_normalize(Vector3::y()),
+            Vector3::new(0.0, 0.0, 0.36),
+            lim,
+            0.04,
+        ),
+        (
+            UnitVector3::new_normalize(Vector3::z()),
+            Vector3::new(0.0, 0.0, 0.30),
+            lim,
+            0.035,
+        ),
+        (
+            UnitVector3::new_normalize(Vector3::y()),
+            Vector3::new(0.0, 0.0, 0.10),
+            lim,
+            0.03,
+        ),
+        (
+            UnitVector3::new_normalize(Vector3::z()),
+            Vector3::new(0.0, 0.0, 0.10),
+            lim,
+            0.025,
+        ),
     ];
 
     let left = model
@@ -57,7 +87,10 @@ fn build_dual_6dof_cell() -> (MultiRobotModel, CollisionEnvironment, unrust_it::
             ),
         );
     }
-    env.add_obstacle(SharedShape::ball(0.10), Isometry3::translation(0.0, 0.15, 0.55));
+    env.add_obstacle(
+        SharedShape::ball(0.10),
+        Isometry3::translation(0.0, 0.15, 0.55),
+    );
     env.add_obstacle(
         SharedShape::cuboid(0.25, 0.25, 0.04),
         Isometry3::translation(0.0, 0.0, 0.30),
@@ -100,7 +133,9 @@ fn main() {
     println!("{}", "-".repeat(102));
 
     bench_us("forward_kinematics (12-DOF f64)", 500, 10_000, || {
-        model.forward_kinematics(black_box(&q), &mut tf_buf).unwrap();
+        model
+            .forward_kinematics(black_box(&q), &mut tf_buf)
+            .unwrap();
         black_box(tf_buf.frame_pose(left_ee));
     });
 

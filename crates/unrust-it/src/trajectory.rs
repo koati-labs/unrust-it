@@ -505,12 +505,9 @@ impl JerkLimitedTrajectory {
                     let tau3 = tau2 * tau;
                     let tau4 = tau3 * tau;
 
-                    let vel = (c1
-                        + 2.0 * c2 * tau
-                        + 3.0 * c3 * tau2
-                        + 4.0 * c4 * tau3
-                        + 5.0 * c5 * tau4)
-                        .abs();
+                    let vel =
+                        (c1 + 2.0 * c2 * tau + 3.0 * c3 * tau2 + 4.0 * c4 * tau3 + 5.0 * c5 * tau4)
+                            .abs();
                     let acc =
                         (2.0 * c2 + 6.0 * c3 * tau + 12.0 * c4 * tau2 + 20.0 * c5 * tau3).abs();
                     let jrk = (6.0 * c3 + 24.0 * c4 * tau + 60.0 * c5 * tau2).abs();
@@ -554,7 +551,8 @@ impl JerkLimitedTrajectory {
         let mut qf_unwrapped = qf.to_vec();
         for q_idx in 0..nq {
             if model.is_q_continuous_angle(q_idx) {
-                qf_unwrapped[q_idx] = q0[q_idx] + model.dof_signed_diff(q_idx, q0[q_idx], qf[q_idx]);
+                qf_unwrapped[q_idx] =
+                    q0[q_idx] + model.dof_signed_diff(q_idx, q0[q_idx], qf[q_idx]);
             }
         }
         for joint in model.joints() {

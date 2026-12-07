@@ -6,15 +6,20 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["io"]
+# Calibration bundle TOML/JSON (de)serialization and OpenCV XML import.
+io = ["dep:serde", "dep:serde_json", "dep:toml", "dep:roxmltree"]
+
 [dependencies]
 nalgebra.workspace = true
 parry3d.workspace = true
 rayon.workspace = true
-roxmltree.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+roxmltree = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
-toml.workspace = true
+toml = { workspace = true, optional = true }
 unrust-it.workspace = true
 wide.workspace = true
 

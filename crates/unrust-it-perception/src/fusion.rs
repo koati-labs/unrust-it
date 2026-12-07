@@ -161,7 +161,8 @@ impl WorldFusionEngine {
         self.voxel_grid.decay_ttl(timestamp_s);
 
         // 30 Hz ESDF layer
-        self.voxel_grid.compute_dynamic_esdf_into(&mut self.dyn_esdf)?;
+        self.voxel_grid
+            .compute_dynamic_esdf_into(&mut self.dyn_esdf)?;
         if let Some(stat) = static_esdf {
             DynamicVoxelGrid::compose_static_and_dynamic_esdf(
                 stat,
@@ -169,7 +170,9 @@ impl WorldFusionEngine {
                 &mut self.fused_esdf,
             )?;
         } else {
-            self.fused_esdf.distances.copy_from_slice(&self.dyn_esdf.distances);
+            self.fused_esdf
+                .distances
+                .copy_from_slice(&self.dyn_esdf.distances);
             self.fused_esdf.bump_generation();
         }
 
@@ -240,8 +243,11 @@ impl WorldFusionEngine {
                             continue;
                         }
 
-                        let pose =
-                            Isometry3::translation(obs.position[0], obs.position[1], obs.position[2]);
+                        let pose = Isometry3::translation(
+                            obs.position[0],
+                            obs.position[1],
+                            obs.position[2],
+                        );
                         let vel = Vector3::new(obs.velocity[0], obs.velocity[1], obs.velocity[2]);
                         if dr > 1e-4 {
                             scene.update_obstacle(prev.handle, SharedShape::ball(rad), pose)?;

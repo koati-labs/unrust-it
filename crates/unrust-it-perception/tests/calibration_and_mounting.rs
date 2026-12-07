@@ -3,7 +3,7 @@ use nalgebra::{Isometry3, Point3};
 use std::f64::consts::PI;
 use unrust_it::{CollisionEnvironment, MultiRobotModel, RobotId};
 use unrust_it_perception::{
-    CalibrationBundle, CameraIntrinsics, CameraModel, LidarIntrinsics, RadarIntrinsics, RayLutF32,
+    CalibrationBundle, CameraIntrinsics, CameraModel, LidarIntrinsics, RayLutF32,
     SensorCalibration, SensorIntrinsics, SensorMount, SensorPoseSpec,
 };
 use unrust_it_urdf::add_urdf_to_scene;
@@ -134,6 +134,7 @@ fn ray_lut_camera_decimated_simd_and_lidar_match_exact() {
 }
 
 #[test]
+#[cfg(feature = "io")]
 fn calibration_bundle_toml_json_and_opencv_xml_roundtrip() {
     let mut bundle = CalibrationBundle::new("workcell_rig_v1");
     bundle.description = "Eye-to-Hand RGB-D + 3D LiDAR + Eye-in-Hand mmWave Radar".into();
@@ -173,7 +174,7 @@ fn calibration_bundle_toml_json_and_opencv_xml_roundtrip() {
             link_name: "arm0_flange_link".into(),
         },
         extrinsics: SensorPoseSpec::from_xyz_rpy([0.04, 0.0, 0.02], [0.0, 0.0, 0.0]),
-        intrinsics: SensorIntrinsics::Radar(RadarIntrinsics {
+        intrinsics: SensorIntrinsics::Radar(unrust_it_perception::RadarIntrinsics {
             azimuth_fov_rad: 2.0,
             elevation_fov_rad: 0.6,
             min_range_m: 0.05,
@@ -254,8 +255,15 @@ fn eye_to_hand_and_eye_in_hand_fk_and_jacobian_velocity_validation() {
     let mut model = MultiRobotModel::new();
     let mut env = CollisionEnvironment::new();
     let base_pose = Isometry3::translation(0.2, -0.3, 0.0);
-    add_urdf_to_scene(&mut model, &mut env, ARM_6DOF_URDF, RobotId(0), "arm0_", base_pose)
-        .expect("load 6-DOF URDF");
+    add_urdf_to_scene(
+        &mut model,
+        &mut env,
+        ARM_6DOF_URDF,
+        RobotId(0),
+        "arm0_",
+        base_pose,
+    )
+    .expect("load 6-DOF URDF");
 
     let eih_extrinsics = SensorPoseSpec::from_xyz_rpy([0.04, -0.02, 0.07], [0.1, -0.2, 0.3]);
     let eth_extrinsics = SensorPoseSpec::from_xyz_rpy([1.1, 0.4, 1.2], [0.0, 0.8, -2.5]);

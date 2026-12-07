@@ -121,7 +121,9 @@ fn triple_buffer_wait_free_spsc_never_tears() {
     assert!(last_seq > 0);
 }
 
-fn run_sync_scenario(blocking_pose: Isometry3<f64>) -> (Vec<Vec<f64>>, usize, usize, Vec<f64>, bool) {
+fn run_sync_scenario(
+    blocking_pose: Isometry3<f64>,
+) -> (Vec<Vec<f64>>, usize, usize, Vec<f64>, bool) {
     let (scene, q_start, q_goal, _) = build_arm_scene();
     let model = scene.model().clone();
     let dof = model.dof();
@@ -229,13 +231,25 @@ fn sync_pipeline_is_deterministic_and_replans_on_dynamic_obstacle() {
     let (traj_a, replan_a, inv_a, q_a, free_a) = run_sync_scenario(blocking_pose);
     let (traj_b, replan_b, inv_b, q_b, free_b) = run_sync_scenario(blocking_pose);
 
-    assert!(free_a && free_b, "SyncPipeline entered collision after replan");
-    assert!(inv_a >= 1, "expected >= 1 horizon invalidation, got {inv_a}");
-    assert!(replan_a >= 2, "expected >= 2 plans (initial + replan), got {replan_a}");
+    assert!(
+        free_a && free_b,
+        "SyncPipeline entered collision after replan"
+    );
+    assert!(
+        inv_a >= 1,
+        "expected >= 1 horizon invalidation, got {inv_a}"
+    );
+    assert!(
+        replan_a >= 2,
+        "expected >= 2 plans (initial + replan), got {replan_a}"
+    );
     assert_eq!(replan_a, replan_b);
     assert_eq!(inv_a, inv_b);
     assert_eq!(q_a, q_b, "SyncPipeline final state was non-deterministic");
-    assert_eq!(traj_a, traj_b, "SyncPipeline trajectories diverged across identical runs");
+    assert_eq!(
+        traj_a, traj_b,
+        "SyncPipeline trajectories diverged across identical runs"
+    );
 }
 
 #[test]
@@ -289,7 +303,10 @@ fn split_pipeline_dynamic_obstacle_triggers_automatic_background_replan() {
     // Step RT until the initial background plan (plan_id >= 1) is acquired and arm starts moving.
     let deadline = Instant::now() + Duration::from_secs(5);
     while rt.active_plan_id() < 1 {
-        assert!(Instant::now() < deadline, "timed out waiting for initial plan");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for initial plan"
+        );
         rt.tick(0.002).expect("rt tick");
         thread::sleep(Duration::from_millis(1));
     }
